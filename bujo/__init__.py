@@ -1,0 +1,26 @@
+"""Core package for the Python Bullet Journal (`bujo`) library."""
+
+from bujo.exceptions import (
+    BujoError,
+    EmptyNameError,
+    EntryNotFoundError,
+    InvalidDateError,
+    InvalidSignifierError,
+    InvalidStateTransitionError,
+    PersistenceError,
+    ValidationError,
+)
+
+__version__: str = "0.1.0"
+
+__all__: list[str] = [
+    "__version__",
+    "BujoError",
+    "ValidationError",
+    "EmptyNameError",
+    "InvalidDateError",
+    "InvalidSignifierError",
+    "EntryNotFoundError",
+    "InvalidStateTransitionError",
+    "PersistenceError",
+]
