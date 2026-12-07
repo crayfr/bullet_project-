@@ -1,0 +1,397 @@
+"""Unit tests for logging configuration, daily logs and the journal."""
+
+import logging
+from collections.abc import Iterator
+from datetime import date, time
+from pathlib import Path
+
+import pytest
+
+from bujo.exceptions import (
+    EntryNotFoundError,
+    InvalidDateError,
+    InvalidStateTransitionError,
+    ValidationError,
+)
+from bujo.journal import BulletJournal
+from bujo.logging_config import (
+    DEBUG_LOG_FILENAME,
+    ERROR_LOG_FILENAME,
+    LOGGER_NAME,
+    reset_logging,
+    setup_logging,
+)
+from bujo.logs import DailyLog
+from bujo.models import Event, Note, Task, TaskStatus
+
+
+@pytest.fixture
+def log_dir(tmp_path: Path) -> Iterator[Path]:
+    """Provide a temporary log directory and clean handlers afterwards."""
+    directory = tmp_path / "logs"
+    yield directory
+    reset_logging()
+
+
+def _read(path: Path) -> str:
+    """Return the UTF-8 content of a log file."""
+    return path.read_text(encoding="utf-8")
+
+
+def _own_handlers() -> list[logging.Handler]:
+    """Return the file handlers currently attached to the bujo logger."""
+    return [
+        handler
+        for handler in logging.getLogger(LOGGER_NAME).handlers
+        if isinstance(handler, logging.FileHandler)
+    ]
+
+
+class TestSetupLogging:
+    """Tests for ``setup_logging`` and ``reset_logging``."""
+
+    def test_creates_directory_and_files(self, log_dir: Path) -> None:
+        """The directory and both log files are created."""
+        setup_logging(log_dir)
+        assert (log_dir / DEBUG_LOG_FILENAME).is_file()
+        assert (log_dir / ERROR_LOG_FILENAME).is_file()
+
+    def test_returns_bujo_logger(self, log_dir: Path) -> None:
+        """The returned logger is the package root logger."""
+        logger = setup_logging(log_dir)
+        assert logger.name == LOGGER_NAME
+        assert logger.level == logging.DEBUG
+
+    def test_debug_and_info_only_in_debug_log(self, log_dir: Path) -> None:
+        """DEBUG and INFO records go to debug.log but not errors.log."""
+        logger = setup_logging(log_dir)
+        logger.debug("debug-message")
+        logger.info("info-message")
+        debug_content = _read(log_dir / DEBUG_LOG_FILENAME)
+        error_content = _read(log_dir / ERROR_LOG_FILENAME)
+        assert "debug-message" in debug_content
+        assert "info-message" in debug_content
+        assert "info-message" not in error_content
+        assert "debug-message" not in error_content
+
+    def test_warning_not_in_error_log(self, log_dir: Path) -> None:
+        """WARNING is below the error handler threshold."""
+        logger = setup_logging(log_dir)
+        logger.warning("warning-message")
+        assert "warning-message" in _read(log_dir / DEBUG_LOG_FILENAME)
+        assert "warning-message" not in _read(log_dir / ERROR_LOG_FILENAME)
+
+    @pytest.mark.parametrize("level", [logging.ERROR, logging.CRITICAL])
+    def test_error_and_critical_in_both(
+        self, log_dir: Path, level: int
+    ) -> None:
+        """ERROR and CRITICAL records are written to both files."""
+        logger = setup_logging(log_dir)
+        logger.log(level, "serious-message")
+        assert "serious-message" in _read(log_dir / DEBUG_LOG_FILENAME)
+        assert "serious-message" in _read(log_dir / ERROR_LOG_FILENAME)
+
+    def test_child_module_logger_propagates(self, log_dir: Path) -> None:
+        """A module logger such as ``bujo.journal`` reaches the files."""
+        setup_logging(log_dir)
+        logging.getLogger("bujo.journal").error("child-message")
+        assert "bujo.journal" in _read(log_dir / ERROR_LOG_FILENAME)
+
+    def test_is_idempotent(self, log_dir: Path) -> None:
+        """Calling setup twice keeps two handlers and writes once."""
+        setup_logging(log_dir)
+        logger = setup_logging(log_dir)
+        assert len(_own_handlers()) == 2
+        logger.error("unique-message")
+        for filename in (DEBUG_LOG_FILENAME, ERROR_LOG_FILENAME):
+            assert _read(log_dir / filename).count("unique-message") == 1
+
+    def test_second_call_redirects(
+        self, log_dir: Path, tmp_path: Path
+    ) -> None:
+        """A second call with another directory redirects the logs."""
+        setup_logging(log_dir)
+        other_dir = tmp_path / "other"
+        logger = setup_logging(other_dir)
+        logger.info("redirected-message")
+        assert len(_own_handlers()) == 2
+        assert "redirected-message" in _read(other_dir / DEBUG_LOG_FILENAME)
+        assert "redirected-message" not in _read(log_dir / DEBUG_LOG_FILENAME)
+
+    def test_accepts_string_path(self, log_dir: Path) -> None:
+        """The log directory can be given as a string."""
+        setup_logging(str(log_dir))
+        assert (log_dir / DEBUG_LOG_FILENAME).is_file()
+
+    def test_reset_removes_only_own_handlers(self, log_dir: Path) -> None:
+        """Handlers added by the application are kept by reset."""
+        logger = setup_logging(log_dir)
+        foreign = logging.NullHandler()
+        logger.addHandler(foreign)
+        try:
+            reset_logging()
+            assert _own_handlers() == []
+            assert foreign in logger.handlers
+        finally:
+            logger.removeHandler(foreign)
+
+    def test_reset_without_setup_is_noop(self) -> None:
+        """Resetting when nothing is configured does not fail."""
+        reset_logging()
+        assert _own_handlers() == []
+
+
+DAY: date = date(2026, 12, 7)
+OTHER_DAY: date = date(2026, 12, 8)
+
+
+@pytest.fixture
+def daily_log() -> DailyLog:
+    """Provide an empty daily log for ``DAY``."""
+    return DailyLog(DAY)
+
+
+@pytest.fixture
+def journal() -> BulletJournal:
+    """Provide an empty journal."""
+    return BulletJournal()
+
+
+class TestDailyLog:
+    """Tests for ``DailyLog``."""
+
+    def test_defaults_to_today(self) -> None:
+        """Without a date, the log covers today."""
+        assert DailyLog().log_date == date.today()
+
+    def test_starts_empty(self, daily_log: DailyLog) -> None:
+        """A new log has no entries."""
+        assert len(daily_log) == 0
+        assert daily_log.entries == []
+
+    def test_add_and_get_by_id(self, daily_log: DailyLog) -> None:
+        """An added entry can be retrieved by its ID."""
+        task = daily_log.add_entry(Task("Write tests", log_date=DAY))
+        assert daily_log.get_entry(task.id) is task
+        assert task.id in daily_log
+        assert len(daily_log) == 1
+
+    def test_keeps_insertion_order(self, daily_log: DailyLog) -> None:
+        """Entries are listed and iterated in insertion order."""
+        task = daily_log.add_entry(Task("A", log_date=DAY))
+        note = daily_log.add_entry(Note("B", log_date=DAY))
+        assert daily_log.entries == [task, note]
+        assert list(daily_log) == [task, note]
+
+    def test_rejects_duplicate_id(self, daily_log: DailyLog) -> None:
+        """The same entry cannot be added twice."""
+        task = daily_log.add_entry(Task("A", log_date=DAY))
+        with pytest.raises(ValidationError):
+            daily_log.add_entry(task)
+
+    def test_rejects_other_date(self, daily_log: DailyLog) -> None:
+        """An entry dated for another day is rejected."""
+        with pytest.raises(InvalidDateError):
+            daily_log.add_entry(Task("A", log_date=OTHER_DAY))
+
+    def test_get_unknown_id_raises(self, daily_log: DailyLog) -> None:
+        """Looking up an unknown ID raises ``EntryNotFoundError``."""
+        with pytest.raises(EntryNotFoundError):
+            daily_log.get_entry("missing")
+
+    def test_remove_entry(self, daily_log: DailyLog) -> None:
+        """A removed entry is returned and no longer in the log."""
+        task = daily_log.add_entry(Task("A", log_date=DAY))
+        assert daily_log.remove_entry(task.id) is task
+        assert task.id not in daily_log
+
+    def test_remove_unknown_id_raises(self, daily_log: DailyLog) -> None:
+        """Removing an unknown ID raises ``EntryNotFoundError``."""
+        with pytest.raises(EntryNotFoundError):
+            daily_log.remove_entry("missing")
+
+    def test_find_by_name(self, daily_log: DailyLog) -> None:
+        """Name search is case-insensitive and returns all matches."""
+        first = daily_log.add_entry(Task("Read", log_date=DAY))
+        second = daily_log.add_entry(Note(" read ", log_date=DAY))
+        daily_log.add_entry(Task("Write", log_date=DAY))
+        assert daily_log.find_by_name("READ") == [first, second]
+        assert daily_log.find_by_name("unknown") == []
+
+    def test_get_tasks_filters(self, daily_log: DailyLog) -> None:
+        """Only tasks are returned, optionally filtered by status."""
+        todo = daily_log.add_entry(Task("A", log_date=DAY))
+        done = daily_log.add_entry(
+            Task("B", status=TaskStatus.DONE, log_date=DAY)
+        )
+        daily_log.add_entry(Note("C", log_date=DAY))
+        daily_log.add_entry(Event("D", event_date=DAY))
+        assert daily_log.get_tasks() == [todo, done]
+        assert daily_log.get_tasks(TaskStatus.DONE) == [done]
+        assert daily_log.pending_tasks() == [todo]
+
+    def test_repr(self, daily_log: DailyLog) -> None:
+        """The representation shows the date and entry count."""
+        assert repr(daily_log) == (
+            "DailyLog(log_date=datetime.date(2026, 12, 7), entries=0)"
+        )
+
+
+class TestBulletJournal:
+    """Tests for ``BulletJournal``."""
+
+    def test_add_task_defaults_to_today(self, journal: BulletJournal) -> None:
+        """A task without date goes to today's log."""
+        task = journal.add_task("Write tests", "Cover the journal")
+        assert isinstance(task, Task)
+        assert task.status is TaskStatus.TODO
+        assert task.description == "Cover the journal"
+        assert task.log_date == date.today()
+        assert journal.get_daily_log().get_entry(task.id) is task
+
+    def test_add_event(self, journal: BulletJournal) -> None:
+        """An event is logged on ``log_date`` and keeps its own date."""
+        event = journal.add_event(
+            "Review", OTHER_DAY, event_time=time(18, 30), log_date=DAY
+        )
+        assert isinstance(event, Event)
+        assert event.log_date == DAY
+        assert event.event_date == OTHER_DAY
+        assert event.event_time == time(18, 30)
+        assert event.id in journal.get_daily_log(DAY)
+
+    def test_add_note(self, journal: BulletJournal) -> None:
+        """A note is added to the requested day."""
+        note = journal.add_note("PEP 8", log_date=DAY)
+        assert isinstance(note, Note)
+        assert journal.get_entry(note.id) is note
+
+    def test_daily_log_created_once(self, journal: BulletJournal) -> None:
+        """The same daily log is returned for the same date."""
+        assert journal.get_daily_log(DAY) is journal.get_daily_log(DAY)
+
+    def test_daily_logs_sorted(self, journal: BulletJournal) -> None:
+        """Daily logs are listed by date."""
+        journal.add_note("Later", log_date=OTHER_DAY)
+        journal.add_note("Earlier", log_date=DAY)
+        days = [log.log_date for log in journal.daily_logs]
+        assert days == [DAY, OTHER_DAY]
+
+    def test_get_unknown_entry_raises(self, journal: BulletJournal) -> None:
+        """Looking up an unknown ID raises ``EntryNotFoundError``."""
+        with pytest.raises(EntryNotFoundError):
+            journal.get_entry("missing")
+
+    def test_delete_entry(self, journal: BulletJournal) -> None:
+        """A deleted entry is no longer found."""
+        note = journal.add_note("Temp", log_date=DAY)
+        assert journal.delete_entry(note.id) is note
+        with pytest.raises(EntryNotFoundError):
+            journal.get_entry(note.id)
+
+    def test_delete_unknown_entry_raises(
+        self, journal: BulletJournal
+    ) -> None:
+        """Deleting an unknown ID raises ``EntryNotFoundError``."""
+        with pytest.raises(EntryNotFoundError):
+            journal.delete_entry("missing")
+
+    def test_pending_tasks(self, journal: BulletJournal) -> None:
+        """Pending tasks are listed by day, events and notes excluded."""
+        later = journal.add_task("Later", log_date=OTHER_DAY)
+        first = journal.add_task("First", log_date=DAY)
+        journal.add_note("Not a task", log_date=DAY)
+        assert journal.pending_tasks() == [first, later]
+        assert journal.pending_tasks(DAY) == [first]
+        assert journal.pending_tasks(date(2000, 1, 1)) == []
+
+    def test_complete_task_delegates_to_task(
+        self,
+        journal: BulletJournal,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Completion is delegated to ``Task.complete``."""
+        task = journal.add_task("A", log_date=DAY)
+        called: list[str] = []
+
+        def fake_complete(self: Task) -> None:
+            called.append(self.id)
+
+        monkeypatch.setattr(Task, "complete", fake_complete)
+        assert journal.complete_task(task.id) is task
+        assert called == [task.id]
+
+    @pytest.mark.xfail(
+        raises=NotImplementedError,
+        reason="Task.complete() is implemented in Pole A (Level 1).",
+    )
+    def test_complete_task_sets_done(self, journal: BulletJournal) -> None:
+        """A completed task is DONE and no longer pending."""
+        task = journal.add_task("A", log_date=DAY)
+        journal.complete_task(task.id)
+        assert task.status is TaskStatus.DONE
+        assert journal.pending_tasks() == []
+
+    def test_complete_forbidden_transition_is_logged(
+        self,
+        journal: BulletJournal,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A refused transition is logged at ERROR and re-raised."""
+        task = journal.add_task("A", log_date=DAY)
+
+        def refuse(self: Task) -> None:
+            raise InvalidStateTransitionError()
+
+        monkeypatch.setattr(Task, "complete", refuse)
+        with pytest.raises(InvalidStateTransitionError):
+            journal.complete_task(task.id)
+        assert any(r.levelno == logging.ERROR for r in caplog.records)
+
+    @pytest.mark.parametrize("kind", ["note", "event"])
+    def test_complete_non_task_raises(
+        self, journal: BulletJournal, kind: str
+    ) -> None:
+        """Only tasks can be completed."""
+        if kind == "note":
+            entry = journal.add_note("N", log_date=DAY)
+        else:
+            entry = journal.add_event("E", DAY, log_date=DAY)
+        with pytest.raises(InvalidStateTransitionError):
+            journal.complete_task(entry.id)
+
+    def test_complete_unknown_raises(self, journal: BulletJournal) -> None:
+        """Completing an unknown ID raises ``EntryNotFoundError``."""
+        with pytest.raises(EntryNotFoundError):
+            journal.complete_task("missing")
+
+    def test_actions_are_logged(
+        self, journal: BulletJournal, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """User actions go to INFO and failures to ERROR."""
+        caplog.set_level(logging.DEBUG, logger=LOGGER_NAME)
+        note = journal.add_note("Logged", log_date=DAY)
+        journal.delete_entry(note.id)
+        with pytest.raises(EntryNotFoundError):
+            journal.delete_entry(note.id)
+        messages = [(r.levelno, r.getMessage()) for r in caplog.records]
+        added = f"Added note 'Logged' ({note.id}) on {DAY}."
+        deleted = f"Deleted note 'Logged' ({note.id})."
+        assert (logging.INFO, added) in messages
+        assert (logging.INFO, deleted) in messages
+        assert any(level == logging.ERROR for level, _ in messages)
+
+    def test_actions_reach_log_files(
+        self, journal: BulletJournal, log_dir: Path
+    ) -> None:
+        """With ``setup_logging``, journal records reach both files."""
+        setup_logging(log_dir)
+        journal.add_task("Visible", log_date=DAY)
+        with pytest.raises(EntryNotFoundError):
+            journal.delete_entry("missing")
+        debug_content = _read(log_dir / DEBUG_LOG_FILENAME)
+        error_content = _read(log_dir / ERROR_LOG_FILENAME)
+        assert "Added task 'Visible'" in debug_content
+        assert "Added task 'Visible'" not in error_content
+        assert "Entry 'missing' not found" in error_content
