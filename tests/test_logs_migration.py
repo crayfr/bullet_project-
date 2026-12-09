@@ -2,12 +2,13 @@
 
 import logging
 from collections.abc import Iterator
-from datetime import date, time
+from datetime import date, datetime, time
 from pathlib import Path
 
 import pytest
 
 from bujo.exceptions import (
+    EmptyNameError,
     EntryNotFoundError,
     InvalidDateError,
     InvalidStateTransitionError,
@@ -391,3 +392,62 @@ class TestBulletJournal:
         assert "Added task 'Visible'" in debug_content
         assert "Added task 'Visible'" not in error_content
         assert "Entry 'missing' not found" in error_content
+
+
+class TestJournalValidation:
+    """Tests for input validation and error logging in the journal."""
+
+    @pytest.mark.parametrize("name", ["", "   "])
+    def test_empty_name_is_logged(
+        self,
+        journal: BulletJournal,
+        caplog: pytest.LogCaptureFixture,
+        name: str,
+    ) -> None:
+        """An empty task name raises ``EmptyNameError`` and is logged."""
+        with pytest.raises(EmptyNameError):
+            journal.add_task(name, log_date=DAY)
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert errors
+        assert "Cannot add task" in errors[0].getMessage()
+        assert journal.pending_tasks() == []
+
+    def test_invalid_event_date_is_logged(
+        self, journal: BulletJournal, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An invalid event date raises ``InvalidDateError`` and is logged."""
+        with pytest.raises(InvalidDateError):
+            journal.add_event("E", "2026-12-07", log_date=DAY)  # type: ignore[arg-type]
+        assert any(
+            "Cannot add event" in r.getMessage() for r in caplog.records
+        )
+
+    def test_empty_note_name_is_logged(
+        self, journal: BulletJournal, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An empty note name raises ``EmptyNameError`` and is logged."""
+        with pytest.raises(EmptyNameError):
+            journal.add_note("", log_date=DAY)
+        assert any(
+            "Cannot add note" in r.getMessage() for r in caplog.records
+        )
+
+    @pytest.mark.parametrize(
+        "bad_date", ["2026-12-07", datetime(2026, 12, 7, 10, 0), 20261207]
+    )
+    def test_invalid_log_date_creates_no_log(
+        self, journal: BulletJournal, bad_date: object
+    ) -> None:
+        """An invalid ``log_date`` is refused before creating a log."""
+        with pytest.raises(InvalidDateError):
+            journal.add_task("A", log_date=bad_date)  # type: ignore[arg-type]
+        assert journal.daily_logs == []
+
+    def test_validation_error_reaches_error_file(
+        self, journal: BulletJournal, log_dir: Path
+    ) -> None:
+        """Validation errors are written to errors.log."""
+        setup_logging(log_dir)
+        with pytest.raises(EmptyNameError):
+            journal.add_task("", log_date=DAY)
+        assert "Cannot add task" in _read(log_dir / ERROR_LOG_FILENAME)

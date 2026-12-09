@@ -1,16 +1,37 @@
 """Main facade of the library: the ``BulletJournal`` class."""
 
 import logging
-from datetime import date, time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import date, datetime, time
 from typing import TypeVar
 
-from bujo.exceptions import EntryNotFoundError, InvalidStateTransitionError
+from bujo.exceptions import (
+    EntryNotFoundError,
+    InvalidDateError,
+    InvalidStateTransitionError,
+    ValidationError,
+)
 from bujo.logs import DailyLog
 from bujo.models import Entry, Event, Note, Task
 
 logger = logging.getLogger(__name__)
 
 EntryT = TypeVar("EntryT", bound=Entry)
+
+
+@contextmanager
+def _log_validation_errors(action: str) -> Iterator[None]:
+    """Log at ERROR level any ``ValidationError`` raised, then re-raise it.
+
+    Args:
+        action: Short description of the attempted action, for the log.
+    """
+    try:
+        yield
+    except ValidationError as error:
+        logger.error("Cannot %s: %s", action, error)
+        raise
 
 
 class BulletJournal:
@@ -29,7 +50,18 @@ class BulletJournal:
         """Return the daily log of ``log_date`` (default: today).
 
         The log is created on first access.
+
+        Raises:
+            InvalidDateError: If ``log_date`` is not a ``date``.
         """
+        # datetime hérite de date : on le refuse explicitement.
+        if log_date is not None and (
+            not isinstance(log_date, date) or isinstance(log_date, datetime)
+        ):
+            logger.error("Invalid log date: %r.", log_date)
+            raise InvalidDateError(
+                f"log_date must be a date (not datetime), got {log_date!r}."
+            )
         day = log_date if log_date is not None else date.today()
         if day not in self._daily_logs:
             self._daily_logs[day] = DailyLog(day)
@@ -44,8 +76,9 @@ class BulletJournal:
     ) -> Task:
         """Create a task in the daily log of ``log_date`` and return it."""
         daily_log = self.get_daily_log(log_date)
-        task = Task(name, description, log_date=daily_log.log_date)
-        return self._add(daily_log, task)
+        with _log_validation_errors("add task"):
+            task = Task(name, description, log_date=daily_log.log_date)
+            return self._add(daily_log, task)
 
     def add_event(
         self,
@@ -61,14 +94,15 @@ class BulletJournal:
         differ from ``event_date``, the day it takes place.
         """
         daily_log = self.get_daily_log(log_date)
-        event = Event(
-            name,
-            event_date,
-            description,
-            event_time=event_time,
-            log_date=daily_log.log_date,
-        )
-        return self._add(daily_log, event)
+        with _log_validation_errors("add event"):
+            event = Event(
+                name,
+                event_date,
+                description,
+                event_time=event_time,
+                log_date=daily_log.log_date,
+            )
+            return self._add(daily_log, event)
 
     def add_note(
         self,
@@ -78,8 +112,9 @@ class BulletJournal:
     ) -> Note:
         """Create a note in the daily log of ``log_date`` and return it."""
         daily_log = self.get_daily_log(log_date)
-        note = Note(name, description, log_date=daily_log.log_date)
-        return self._add(daily_log, note)
+        with _log_validation_errors("add note"):
+            note = Note(name, description, log_date=daily_log.log_date)
+            return self._add(daily_log, note)
 
     def get_entry(self, entry_id: str) -> Entry:
         """Return the entry with the given ID from any daily log.
