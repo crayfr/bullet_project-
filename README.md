@@ -10,19 +10,38 @@ Projet réalisé à CY Tech par **Rayene**, **Radouane** et **Talal**.
 
 - **Python 3.10 ou plus récent** (le code utilise la syntaxe `X | None`).
 - `git`.
+- **Anaconda** (ou Miniconda), recommandé ; à défaut, le module `venv` de Python.
 
 ## Installation
 
+### 1. Cloner le dépôt
+
 ```bash
-# 1. Cloner le dépôt
 git clone https://github.com/crayfr/bullet_project-.git
 cd bullet_project-
+```
 
-# 2. Créer et activer un environnement virtuel
+### 2. Créer et activer un environnement virtuel
+
+**Avec conda (recommandé)** :
+
+```bash
+conda create -n bujo python=3.12
+conda activate bujo
+```
+
+**Alternative avec venv** :
+
+```bash
 python3 -m venv .venv
 source .venv/bin/activate        # Windows : .venv\Scripts\activate
+```
 
-# 3. Installer les dépendances
+### 3. Installer les dépendances
+
+Dans l'environnement activé (conda ou venv) :
+
+```bash
 pip install -r requirements.txt
 ```
 
@@ -78,7 +97,7 @@ except EntryNotFoundError as error:
 
 ## Qualité du code
 
-Toutes les commandes se lancent à la racine du projet, venv activé.
+Toutes les commandes se lancent à la racine du projet, environnement activé.
 
 ```bash
 ruff check .          # PEP 8 (règles E, W, F) + présence des docstrings (règles D)
