@@ -16,6 +16,12 @@ Logs
    :members:
    :special-members: __contains__, __iter__, __len__
 
+Affichage (Rapid Logging)
+-------------------------
+
+.. automodule:: bujo.display
+   :members:
+
 Modèles
 -------
 
