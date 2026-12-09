@@ -15,8 +15,8 @@ Exemple rapide
    journal = BulletJournal()
    task = journal.add_task("Réviser Python", "Chapitre sur la POO")
    journal.add_note("Idée", "Ajouter une CLI")
-   print(journal.pending_tasks())
-   journal.delete_entry(task.id)
+   journal.complete_task(task.id)
+   print(task.status)  # TaskStatus.DONE
 
 .. toctree::
    :maxdepth: 2

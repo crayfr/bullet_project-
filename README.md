@@ -48,6 +48,10 @@ journal.add_note("Idée", "Ajouter une CLI")
 # Lister les tâches en cours
 print([t.name for t in journal.pending_tasks()])   # ['Réviser Python']
 
+# Terminer une tâche par son identifiant
+journal.complete_task(task.id)
+print(task.status)                                 # TaskStatus.DONE
+
 # Supprimer une entrée par son identifiant
 journal.delete_entry(task.id)
 
