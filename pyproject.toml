@@ -1,0 +1,15 @@
+[tool.ruff]
+line-length = 79 
+
+[tool.ruff.lint]
+select = ["E", "W","F","D"]
+
+[tool.ruff.lint.pydocstyle]
+convention="google"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = "."
+
+
+
