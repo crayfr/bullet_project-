@@ -321,10 +321,6 @@ class TestBulletJournal:
         assert journal.complete_task(task.id) is task
         assert called == [task.id]
 
-    @pytest.mark.xfail(
-        raises=NotImplementedError,
-        reason="Task.complete() is implemented in Pole A (Level 1).",
-    )
     def test_complete_task_sets_done(self, journal: BulletJournal) -> None:
         """A completed task is DONE and no longer pending."""
         task = journal.add_task("A", log_date=DAY)
