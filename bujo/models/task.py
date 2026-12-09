@@ -3,7 +3,9 @@
 from collections.abc import Iterable
 from datetime import date, datetime
 from enum import Enum
+from typing import Any
 
+from bujo.exceptions import InvalidStateTransitionError, ValidationError
 from bujo.models.entry import Entry, Signifier
 
 
@@ -65,6 +67,11 @@ class Task(Entry):
             entry_id=entry_id,
             created_at=created_at,
         )
+        if not isinstance(status, TaskStatus):
+            raise ValidationError(
+                f"Expected a TaskStatus instance, got "
+                f"{type(status).__name__}."
+            )
         self._status: TaskStatus = status
 
     @property
@@ -83,37 +90,50 @@ class Task(Entry):
         return "task"
 
     def transition_to(self, new_status: TaskStatus) -> None:
-        """Transition the task to a new validated status (Level 1 contract)."""
-        raise NotImplementedError(
-            "Task state transitions will be implemented in Level 1."
-        )
+        """Transition the task to a new lifecycle status if allowed.
+
+        Args:
+            new_status: Target ``TaskStatus`` state.
+
+        Raises:
+            InvalidStateTransitionError: If ``new_status`` is not a
+                ``TaskStatus`` or the transition from the current status is
+                forbidden.
+        """
+        if not isinstance(new_status, TaskStatus):
+            raise InvalidStateTransitionError(
+                f"Target status must be a TaskStatus, got "
+                f"{type(new_status).__name__}."
+            )
+        if new_status not in ALLOWED_TRANSITIONS[self._status]:
+            raise InvalidStateTransitionError(
+                f"Cannot transition task '{self._name}' from "
+                f"'{self._status.value}' to '{new_status.value}'."
+            )
+        self._status = new_status
 
     def complete(self) -> None:
-        """Mark the task as done (TODO -> DONE, Level 1 contract)."""
-        raise NotImplementedError(
-            "Task completion will be implemented in Level 1."
-        )
+        """Mark the task as done (``TODO`` -> ``DONE``)."""
+        self.transition_to(TaskStatus.DONE)
 
     def reopen(self) -> None:
-        """Reopen a completed task (DONE -> TODO, Level 1 contract)."""
-        raise NotImplementedError(
-            "Task reopening will be implemented in Level 1."
-        )
+        """Reopen a completed task (``DONE`` -> ``TODO``)."""
+        self.transition_to(TaskStatus.TODO)
 
     def migrate(self) -> None:
-        """Mark the task as migrated (TODO -> MIGRATED, Level 1 contract)."""
-        raise NotImplementedError(
-            "Task migration state will be implemented in Level 1."
-        )
+        """Mark the task as migrated (``TODO`` -> ``MIGRATED``)."""
+        self.transition_to(TaskStatus.MIGRATED)
 
     def schedule(self) -> None:
-        """Mark the task as scheduled (TODO -> SCHEDULED, Level 1 contract)."""
-        raise NotImplementedError(
-            "Task scheduling state will be implemented in Level 1."
-        )
+        """Mark the task as scheduled (``TODO`` -> ``SCHEDULED``)."""
+        self.transition_to(TaskStatus.SCHEDULED)
 
     def cancel(self) -> None:
-        """Mark the task as cancelled (TODO -> CANCELLED, Level 1 contract)."""
-        raise NotImplementedError(
-            "Task cancellation will be implemented in Level 1."
-        )
+        """Mark the task as cancelled (``TODO`` -> ``CANCELLED``)."""
+        self.transition_to(TaskStatus.CANCELLED)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the task into a JSON-compatible dictionary."""
+        data = super().to_dict()
+        data["status"] = self._status.value
+        return data
