@@ -1,0 +1,45 @@
+Référence de l'API
+==================
+
+Cette page est générée automatiquement à partir des docstrings du code.
+
+Journal
+-------
+
+.. automodule:: bujo.journal
+   :members:
+
+Logs
+----
+
+.. automodule:: bujo.logs.daily_log
+   :members:
+   :special-members: __contains__, __iter__, __len__
+
+Modèles
+-------
+
+.. automodule:: bujo.models.entry
+   :members:
+
+.. automodule:: bujo.models.task
+   :members:
+
+.. automodule:: bujo.models.event
+   :members:
+
+.. automodule:: bujo.models.note
+   :members:
+
+Exceptions
+----------
+
+.. automodule:: bujo.exceptions
+   :members:
+   :show-inheritance:
+
+Journalisation
+--------------
+
+.. automodule:: bujo.logging_config
+   :members:
