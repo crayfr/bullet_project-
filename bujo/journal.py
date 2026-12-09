@@ -132,30 +132,27 @@ class BulletJournal:
             InvalidStateTransitionError: If the entry is not a task or
                 its status does not allow completion.
         """
-        entry = self.get_entry(entry_id)
-        if not isinstance(entry, Task):
-            logger.error(
-                "Cannot complete %s '%s' (%s): not a task.",
-                entry.entry_type,
-                entry.name,
-                entry_id,
-            )
-            raise InvalidStateTransitionError(
-                f"Entry '{entry_id}' is a {entry.entry_type}, not a task."
-            )
-        try:
-            # La validation de la transition est gérée par Task (Pôle A).
-            entry.complete()
-        except InvalidStateTransitionError:
-            logger.error(
-                "Cannot complete task '%s' (%s) from status %s.",
-                entry.name,
-                entry_id,
-                entry.status.name,
-            )
-            raise
-        logger.info("Completed task '%s' (%s).", entry.name, entry_id)
-        return entry
+        return self._change_task_status(entry_id, "complete", "Completed")
+
+    def cancel_task(self, entry_id: str) -> Task:
+        """Mark the task with the given ID as cancelled and return it.
+
+        Raises:
+            EntryNotFoundError: If no entry has this ID.
+            InvalidStateTransitionError: If the entry is not a task or
+                its status does not allow cancellation.
+        """
+        return self._change_task_status(entry_id, "cancel", "Cancelled")
+
+    def reopen_task(self, entry_id: str) -> Task:
+        """Set a completed task back to ``TODO`` and return it.
+
+        Raises:
+            EntryNotFoundError: If no entry has this ID.
+            InvalidStateTransitionError: If the entry is not a task or
+                is not ``DONE``.
+        """
+        return self._change_task_status(entry_id, "reopen", "Reopened")
 
     def delete_entry(self, entry_id: str) -> Entry:
         """Delete the entry with the given ID and return it.
@@ -194,6 +191,51 @@ class BulletJournal:
             entry.id,
             daily_log.log_date,
         )
+        return entry
+
+    def _change_task_status(
+        self, entry_id: str, action: str, past_tense: str
+    ) -> Task:
+        """Apply the ``Task`` method named ``action`` and log the result.
+
+        Args:
+            entry_id: ID of the task to update.
+            action: Name of the ``Task`` method to call (``complete``...).
+            past_tense: Verb used in the success log message.
+
+        Returns:
+            The updated task.
+
+        Raises:
+            EntryNotFoundError: If no entry has this ID.
+            InvalidStateTransitionError: If the entry is not a task or
+                the transition is forbidden.
+        """
+        entry = self.get_entry(entry_id)
+        if not isinstance(entry, Task):
+            logger.error(
+                "Cannot %s %s '%s' (%s): not a task.",
+                action,
+                entry.entry_type,
+                entry.name,
+                entry_id,
+            )
+            raise InvalidStateTransitionError(
+                f"Entry '{entry_id}' is a {entry.entry_type}, not a task."
+            )
+        try:
+            # Les règles de transition sont dans Task (Pôle A).
+            getattr(entry, action)()
+        except InvalidStateTransitionError:
+            logger.error(
+                "Cannot %s task '%s' (%s) from status %s.",
+                action,
+                entry.name,
+                entry_id,
+                entry.status.name,
+            )
+            raise
+        logger.info("%s task '%s' (%s).", past_tense, entry.name, entry_id)
         return entry
 
     def _find_log(self, entry_id: str) -> DailyLog:

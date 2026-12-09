@@ -451,3 +451,72 @@ class TestJournalValidation:
         with pytest.raises(EmptyNameError):
             journal.add_task("", log_date=DAY)
         assert "Cannot add task" in _read(log_dir / ERROR_LOG_FILENAME)
+
+
+class TestTaskLifecycleInJournal:
+    """Tests for task status changes through the journal."""
+
+    def test_cancel_task(self, journal: BulletJournal) -> None:
+        """A cancelled task is no longer pending."""
+        task = journal.add_task("A", log_date=DAY)
+        assert journal.cancel_task(task.id) is task
+        assert task.status is TaskStatus.CANCELLED
+        assert journal.pending_tasks() == []
+
+    def test_reopen_task(self, journal: BulletJournal) -> None:
+        """A completed task can be set back to TODO."""
+        task = journal.add_task("A", log_date=DAY)
+        journal.complete_task(task.id)
+        assert journal.reopen_task(task.id) is task
+        assert task.status is TaskStatus.TODO
+        assert journal.pending_tasks() == [task]
+
+    @pytest.mark.parametrize(
+        ("setup", "action"),
+        [
+            ("cancel_task", "complete_task"),
+            ("complete_task", "complete_task"),
+            ("complete_task", "cancel_task"),
+            (None, "reopen_task"),
+        ],
+    )
+    def test_forbidden_transitions(
+        self,
+        journal: BulletJournal,
+        caplog: pytest.LogCaptureFixture,
+        setup: str | None,
+        action: str,
+    ) -> None:
+        """Forbidden transitions raise and are logged at ERROR level."""
+        task = journal.add_task("A", log_date=DAY)
+        if setup is not None:
+            getattr(journal, setup)(task.id)
+        status_before = task.status
+        with pytest.raises(InvalidStateTransitionError):
+            getattr(journal, action)(task.id)
+        assert task.status is status_before
+        assert any(r.levelno == logging.ERROR for r in caplog.records)
+
+    @pytest.mark.parametrize("action", ["cancel_task", "reopen_task"])
+    def test_non_task_and_unknown(
+        self, journal: BulletJournal, action: str
+    ) -> None:
+        """Notes are refused and unknown IDs raise ``EntryNotFoundError``."""
+        note = journal.add_note("N", log_date=DAY)
+        with pytest.raises(InvalidStateTransitionError):
+            getattr(journal, action)(note.id)
+        with pytest.raises(EntryNotFoundError):
+            getattr(journal, action)("missing")
+
+    def test_status_changes_are_logged(
+        self, journal: BulletJournal, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Each successful status change is logged at INFO level."""
+        caplog.set_level(logging.INFO, logger=LOGGER_NAME)
+        task = journal.add_task("A", log_date=DAY)
+        journal.complete_task(task.id)
+        journal.reopen_task(task.id)
+        journal.cancel_task(task.id)
+        messages = [r.getMessage() for r in caplog.records]
+        for verb in ("Completed", "Reopened", "Cancelled"):
+            assert f"{verb} task 'A' ({task.id})." in messages
