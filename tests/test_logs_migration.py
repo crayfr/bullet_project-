@@ -2,12 +2,13 @@
 
 import logging
 from collections.abc import Iterator
-from datetime import date, time
+from datetime import date, datetime, time
 from pathlib import Path
 
 import pytest
 
 from bujo.exceptions import (
+    EmptyNameError,
     EntryNotFoundError,
     InvalidDateError,
     InvalidStateTransitionError,
@@ -391,3 +392,131 @@ class TestBulletJournal:
         assert "Added task 'Visible'" in debug_content
         assert "Added task 'Visible'" not in error_content
         assert "Entry 'missing' not found" in error_content
+
+
+class TestJournalValidation:
+    """Tests for input validation and error logging in the journal."""
+
+    @pytest.mark.parametrize("name", ["", "   "])
+    def test_empty_name_is_logged(
+        self,
+        journal: BulletJournal,
+        caplog: pytest.LogCaptureFixture,
+        name: str,
+    ) -> None:
+        """An empty task name raises ``EmptyNameError`` and is logged."""
+        with pytest.raises(EmptyNameError):
+            journal.add_task(name, log_date=DAY)
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert errors
+        assert "Cannot add task" in errors[0].getMessage()
+        assert journal.pending_tasks() == []
+
+    def test_invalid_event_date_is_logged(
+        self, journal: BulletJournal, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An invalid event date raises ``InvalidDateError`` and is logged."""
+        with pytest.raises(InvalidDateError):
+            journal.add_event("E", "2026-12-07", log_date=DAY)  # type: ignore[arg-type]
+        assert any(
+            "Cannot add event" in r.getMessage() for r in caplog.records
+        )
+
+    def test_empty_note_name_is_logged(
+        self, journal: BulletJournal, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An empty note name raises ``EmptyNameError`` and is logged."""
+        with pytest.raises(EmptyNameError):
+            journal.add_note("", log_date=DAY)
+        assert any(
+            "Cannot add note" in r.getMessage() for r in caplog.records
+        )
+
+    @pytest.mark.parametrize(
+        "bad_date", ["2026-12-07", datetime(2026, 12, 7, 10, 0), 20261207]
+    )
+    def test_invalid_log_date_creates_no_log(
+        self, journal: BulletJournal, bad_date: object
+    ) -> None:
+        """An invalid ``log_date`` is refused before creating a log."""
+        with pytest.raises(InvalidDateError):
+            journal.add_task("A", log_date=bad_date)  # type: ignore[arg-type]
+        assert journal.daily_logs == []
+
+    def test_validation_error_reaches_error_file(
+        self, journal: BulletJournal, log_dir: Path
+    ) -> None:
+        """Validation errors are written to errors.log."""
+        setup_logging(log_dir)
+        with pytest.raises(EmptyNameError):
+            journal.add_task("", log_date=DAY)
+        assert "Cannot add task" in _read(log_dir / ERROR_LOG_FILENAME)
+
+
+class TestTaskLifecycleInJournal:
+    """Tests for task status changes through the journal."""
+
+    def test_cancel_task(self, journal: BulletJournal) -> None:
+        """A cancelled task is no longer pending."""
+        task = journal.add_task("A", log_date=DAY)
+        assert journal.cancel_task(task.id) is task
+        assert task.status is TaskStatus.CANCELLED
+        assert journal.pending_tasks() == []
+
+    def test_reopen_task(self, journal: BulletJournal) -> None:
+        """A completed task can be set back to TODO."""
+        task = journal.add_task("A", log_date=DAY)
+        journal.complete_task(task.id)
+        assert journal.reopen_task(task.id) is task
+        assert task.status is TaskStatus.TODO
+        assert journal.pending_tasks() == [task]
+
+    @pytest.mark.parametrize(
+        ("setup", "action"),
+        [
+            ("cancel_task", "complete_task"),
+            ("complete_task", "complete_task"),
+            ("complete_task", "cancel_task"),
+            (None, "reopen_task"),
+        ],
+    )
+    def test_forbidden_transitions(
+        self,
+        journal: BulletJournal,
+        caplog: pytest.LogCaptureFixture,
+        setup: str | None,
+        action: str,
+    ) -> None:
+        """Forbidden transitions raise and are logged at ERROR level."""
+        task = journal.add_task("A", log_date=DAY)
+        if setup is not None:
+            getattr(journal, setup)(task.id)
+        status_before = task.status
+        with pytest.raises(InvalidStateTransitionError):
+            getattr(journal, action)(task.id)
+        assert task.status is status_before
+        assert any(r.levelno == logging.ERROR for r in caplog.records)
+
+    @pytest.mark.parametrize("action", ["cancel_task", "reopen_task"])
+    def test_non_task_and_unknown(
+        self, journal: BulletJournal, action: str
+    ) -> None:
+        """Notes are refused and unknown IDs raise ``EntryNotFoundError``."""
+        note = journal.add_note("N", log_date=DAY)
+        with pytest.raises(InvalidStateTransitionError):
+            getattr(journal, action)(note.id)
+        with pytest.raises(EntryNotFoundError):
+            getattr(journal, action)("missing")
+
+    def test_status_changes_are_logged(
+        self, journal: BulletJournal, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Each successful status change is logged at INFO level."""
+        caplog.set_level(logging.INFO, logger=LOGGER_NAME)
+        task = journal.add_task("A", log_date=DAY)
+        journal.complete_task(task.id)
+        journal.reopen_task(task.id)
+        journal.cancel_task(task.id)
+        messages = [r.getMessage() for r in caplog.records]
+        for verb in ("Completed", "Reopened", "Cancelled"):
+            assert f"{verb} task 'A' ({task.id})." in messages
