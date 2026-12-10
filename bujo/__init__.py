@@ -22,6 +22,7 @@ from bujo.models import (
     Task,
     TaskStatus,
 )
+from bujo.search import search_entries
 
 __version__: str = "0.1.0"
 
@@ -45,4 +46,5 @@ __all__: list[str] = [
     "Signifier",
     "Task",
     "TaskStatus",
+    "search_entries",
 ]
