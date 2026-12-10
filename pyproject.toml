@@ -1,15 +1,20 @@
 [tool.ruff]
-line-length = 79 
+line-length = 79
 
 [tool.ruff.lint]
-select = ["E", "W","F","D"]
+select = ["E", "W", "F", "D"]
 
 [tool.ruff.lint.pydocstyle]
-convention="google"
+convention = "google"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = "."
 
+[tool.coverage.run]
+source = ["bujo"]
+branch = true
 
-
+[tool.coverage.report]
+fail_under = 90
+show_missing = true
