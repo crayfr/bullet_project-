@@ -37,6 +37,20 @@ Modèles
 .. automodule:: bujo.models.note
    :members:
 
+.. automodule:: bujo.models.collection
+   :members:
+   :special-members: __contains__, __iter__, __len__
+
+.. automodule:: bujo.models.index
+   :members:
+   :special-members: __contains__, __iter__, __len__
+
+Recherche
+---------
+
+.. automodule:: bujo.search
+   :members:
+
 Exceptions
 ----------
 
