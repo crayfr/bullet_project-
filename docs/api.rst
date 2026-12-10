@@ -49,3 +49,9 @@ Journalisation
 
 .. automodule:: bujo.logging_config
    :members:
+
+Persistance JSON
+----------------
+
+.. automodule:: bujo.persistence.json_storage
+   :members:
