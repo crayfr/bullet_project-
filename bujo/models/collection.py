@@ -10,8 +10,9 @@ from bujo.exceptions import (
     EntryNotFoundError,
     ValidationError,
 )
-from bujo.models.entry import Entry, _validate_created_at
+from bujo.models.entry import Entry
 from bujo.models.task import Task, TaskStatus
+from bujo.models.validators import validate_created_at
 
 
 def _validate_collection_name(name: str) -> str:
@@ -58,7 +59,7 @@ class Collection:
         self._id: str = _validate_collection_id(collection_id)
         self._name: str = _validate_collection_name(name)
         self._description: str = _validate_collection_description(description)
-        self._created_at: datetime = _validate_created_at(created_at)
+        self._created_at: datetime = validate_created_at(created_at)
         self._entries: dict[str, Entry] = {}
 
     @property
