@@ -23,7 +23,8 @@ from bujo.logging_config import (
     setup_logging,
 )
 from bujo.logs import DailyLog, MonthlyLog
-from bujo.models import Event, Note, Task, TaskStatus
+from bujo.logs.migration import migrate_task
+from bujo.models import Event, Note, Signifier, Task, TaskStatus
 
 
 @pytest.fixture
@@ -652,3 +653,199 @@ class TestMonthlyLogInJournal:
         assert len(calendar) == 31
         assert calendar[OTHER_DAY] == [event]
         assert journal.monthly_logs == []
+
+
+class TestMigrateTaskFunction:
+    """Tests for ``migrate_task`` between two logs."""
+
+    def test_copies_content_with_new_id(self, daily_log: DailyLog) -> None:
+        """The copy keeps the content but has its own ID and date."""
+        target = DailyLog(OTHER_DAY)
+        original = daily_log.add_entry(
+            Task(
+                "Read",
+                "Chapter 2",
+                log_date=DAY,
+                category="School",
+                signifiers=[Signifier.PRIORITY],
+            )
+        )
+        copy = migrate_task(daily_log, target, original.id)
+        assert original.status is TaskStatus.MIGRATED
+        assert daily_log.entries == [original]
+        assert target.entries == [copy]
+        assert copy.id != original.id
+        assert copy.status is TaskStatus.TODO
+        assert copy.log_date == OTHER_DAY
+        assert (copy.name, copy.description) == ("Read", "Chapter 2")
+        assert copy.category == "School"
+        assert copy.signifiers == {Signifier.PRIORITY}
+
+    def test_signifiers_are_independent(self, daily_log: DailyLog) -> None:
+        """Changing the copy does not change the original."""
+        original = daily_log.add_entry(Task("A", log_date=DAY))
+        copy = migrate_task(daily_log, DailyLog(OTHER_DAY), original.id)
+        copy.add_signifier(Signifier.IDEA)
+        assert original.signifiers == frozenset()
+
+    def test_same_log_is_refused(self, daily_log: DailyLog) -> None:
+        """A task cannot be migrated to its own log."""
+        task = daily_log.add_entry(Task("A", log_date=DAY))
+        with pytest.raises(InvalidDateError):
+            migrate_task(daily_log, daily_log, task.id)
+        assert task.status is TaskStatus.TODO
+        assert len(daily_log) == 1
+
+
+class TestMigrationInJournal:
+    """Tests for task migration through the journal."""
+
+    def test_migrate_to_other_day(
+        self, journal: BulletJournal, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Only the new task is pending, and both IDs are logged."""
+        caplog.set_level(logging.INFO, logger=LOGGER_NAME)
+        task = journal.add_task("A", log_date=DAY)
+        new_task = journal.migrate_task(task.id, OTHER_DAY)
+        assert task.status is TaskStatus.MIGRATED
+        assert journal.pending_tasks() == [new_task]
+        assert journal.get_entry(task.id) is task
+        assert journal.get_entry(new_task.id) is new_task
+        assert caplog.records[-1].getMessage() == (
+            f"Migrated task 'A' ({task.id}) from {DAY} to {OTHER_DAY} "
+            f"({new_task.id})."
+        )
+
+    def test_migrate_keeps_existing_target_entries(
+        self, journal: BulletJournal
+    ) -> None:
+        """Entries already in the target log are kept."""
+        note = journal.add_note("Already here", log_date=OTHER_DAY)
+        task = journal.add_task("A", log_date=DAY)
+        new_task = journal.migrate_task(task.id, OTHER_DAY)
+        assert journal.get_daily_log(OTHER_DAY).entries == [note, new_task]
+
+    def test_migrate_several_times(self, journal: BulletJournal) -> None:
+        """A migrated copy can be migrated again, not the original."""
+        task = journal.add_task("A", log_date=DAY)
+        second = journal.migrate_task(task.id, OTHER_DAY)
+        third = journal.migrate_task(second.id, date(2026, 12, 9))
+        assert len({task.id, second.id, third.id}) == 3
+        assert journal.pending_tasks() == [third]
+        with pytest.raises(InvalidStateTransitionError):
+            journal.migrate_task(task.id, OTHER_DAY)
+
+    @pytest.mark.parametrize(
+        "action", ["complete_task", "cancel_task"]
+    )
+    def test_finished_task_is_refused(
+        self,
+        journal: BulletJournal,
+        caplog: pytest.LogCaptureFixture,
+        action: str,
+    ) -> None:
+        """A done or cancelled task stays as it is, without new log."""
+        task = journal.add_task("A", log_date=DAY)
+        getattr(journal, action)(task.id)
+        status_before = task.status
+        with pytest.raises(InvalidStateTransitionError):
+            journal.migrate_task(task.id, OTHER_DAY)
+        with pytest.raises(InvalidStateTransitionError):
+            journal.migrate_task_to_month(task.id, 2027, 1)
+        assert task.status is status_before
+        assert [log.log_date for log in journal.daily_logs] == [DAY]
+        assert journal.monthly_logs == []
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert len(errors) == 2
+
+    def test_note_and_event_are_refused(self, journal: BulletJournal) -> None:
+        """Only tasks can be migrated."""
+        note = journal.add_note("N", log_date=DAY)
+        event = journal.add_event("E", DAY, log_date=DAY)
+        for entry in (note, event):
+            with pytest.raises(InvalidStateTransitionError):
+                journal.migrate_task(entry.id, OTHER_DAY)
+        assert len(journal.daily_logs) == 1
+
+    def test_unknown_id_and_invalid_target(
+        self, journal: BulletJournal
+    ) -> None:
+        """Unknown IDs and invalid targets change nothing."""
+        task = journal.add_task("A", log_date=DAY)
+        with pytest.raises(EntryNotFoundError):
+            journal.migrate_task("missing", OTHER_DAY)
+        for bad_date in (DAY, "2026-12-08", None, datetime(2026, 12, 8)):
+            with pytest.raises(InvalidDateError):
+                journal.migrate_task(task.id, bad_date)
+        with pytest.raises(InvalidDateError):
+            journal.migrate_task_to_month(task.id, 2026, 13)
+        assert task.status is TaskStatus.TODO
+        assert len(journal.daily_logs) == 1
+
+    def test_between_daily_and_monthly(self, journal: BulletJournal) -> None:
+        """A task can go from a day to a month, and back to a day."""
+        task = journal.add_task("A", log_date=DAY)
+        monthly = journal.migrate_task_to_month(task.id, 2027, 1)
+        assert journal.get_monthly_log(2027, 1).entries == [monthly]
+        with pytest.raises(InvalidDateError):
+            journal.migrate_task_to_month(monthly.id, 2027, 1)
+        daily = journal.migrate_task(monthly.id, date(2027, 1, 1))
+        assert monthly.status is TaskStatus.MIGRATED
+        assert journal.pending_tasks() == [daily]
+
+    def test_migrate_day(self, journal: BulletJournal) -> None:
+        """Only pending tasks of the day are migrated, in order."""
+        first = journal.add_task("First", log_date=DAY)
+        done = journal.add_task("Done", log_date=DAY)
+        journal.complete_task(done.id)
+        note = journal.add_note("Note", log_date=DAY)
+        second = journal.add_task("Second", log_date=DAY)
+        new_tasks = journal.migrate_day(DAY, OTHER_DAY)
+        assert [task.name for task in new_tasks] == ["First", "Second"]
+        assert journal.get_daily_log(OTHER_DAY).entries == new_tasks
+        assert journal.get_daily_log(DAY).entries == [
+            first, done, note, second
+        ]
+        assert first.status is second.status is TaskStatus.MIGRATED
+        assert done.status is TaskStatus.DONE
+
+    def test_migrate_day_without_pending(
+        self, journal: BulletJournal
+    ) -> None:
+        """Nothing happens when there is nothing to migrate."""
+        assert journal.migrate_day(DAY, OTHER_DAY) == []
+        assert journal.daily_logs == []
+        journal.add_note("Note", log_date=DAY)
+        assert journal.migrate_day(DAY, OTHER_DAY) == []
+        assert len(journal.daily_logs) == 1
+
+    @pytest.mark.parametrize(
+        ("source", "target"), [(DAY, DAY), ("x", DAY), (DAY, None)]
+    )
+    def test_migrate_day_invalid_dates(
+        self, journal: BulletJournal, source: object, target: object
+    ) -> None:
+        """Identical or invalid days are refused."""
+        with pytest.raises(InvalidDateError):
+            journal.migrate_day(source, target)
+
+    def test_migrate_month_to_next(self, journal: BulletJournal) -> None:
+        """December tasks go to January; daily tasks are untouched."""
+        monthly = journal.add_monthly_task("Month", 2026, 12)
+        daily = journal.add_task("Day", log_date=DAY)
+        new_tasks = journal.migrate_month(2026, 12)
+        assert monthly.status is TaskStatus.MIGRATED
+        assert daily.status is TaskStatus.TODO
+        assert journal.get_monthly_log(2027, 1).entries == new_tasks
+        assert new_tasks[0].log_date == date(2027, 1, 1)
+
+    def test_migrate_month_edge_cases(self, journal: BulletJournal) -> None:
+        """Empty, invalid and last possible months are handled."""
+        assert journal.migrate_month(2026, 12) == []
+        assert journal.monthly_logs == []
+        with pytest.raises(InvalidDateError):
+            journal.migrate_month(2026, 0)
+        last = journal.add_monthly_task("Last", 9999, 12)
+        with pytest.raises(InvalidDateError):
+            journal.migrate_month(9999, 12)
+        assert last.status is TaskStatus.TODO

@@ -7,12 +7,14 @@ from datetime import date, datetime, time
 from typing import TypeVar
 
 from bujo.exceptions import (
+    BujoError,
     EntryNotFoundError,
     InvalidDateError,
     InvalidStateTransitionError,
     ValidationError,
 )
 from bujo.logs import BaseLog, DailyLog, MonthlyLog
+from bujo.logs.migration import migrate_task
 from bujo.models import Entry, Event, Note, Task
 
 logger = logging.getLogger(__name__)
@@ -32,6 +34,16 @@ def _log_validation_errors(action: str) -> Iterator[None]:
     except ValidationError as error:
         logger.error("Cannot %s: %s", action, error)
         raise
+
+
+def _check_date(day: date) -> None:
+    """Raise ``InvalidDateError`` and log it if ``day`` is not a date."""
+    # datetime hérite de date : on le refuse explicitement.
+    if not isinstance(day, date) or isinstance(day, datetime):
+        logger.error("Invalid log date: %r.", day)
+        raise InvalidDateError(
+            f"log_date must be a date (not datetime), got {day!r}."
+        )
 
 
 class BulletJournal:
@@ -60,15 +72,8 @@ class BulletJournal:
         Raises:
             InvalidDateError: If ``log_date`` is not a ``date``.
         """
-        # datetime hérite de date : on le refuse explicitement.
-        if log_date is not None and (
-            not isinstance(log_date, date) or isinstance(log_date, datetime)
-        ):
-            logger.error("Invalid log date: %r.", log_date)
-            raise InvalidDateError(
-                f"log_date must be a date (not datetime), got {log_date!r}."
-            )
         day = log_date if log_date is not None else date.today()
+        _check_date(day)
         if day not in self._daily_logs:
             self._daily_logs[day] = DailyLog(day)
             logger.debug("Created daily log %s.", day)
@@ -210,6 +215,91 @@ class BulletJournal:
         """
         return self._change_task_status(entry_id, "reopen", "Reopened")
 
+    def migrate_task(self, entry_id: str, target_date: date) -> Task:
+        """Migrate a task to the daily log of another day.
+
+        The original task, from a daily or monthly log, becomes
+        ``MIGRATED`` and a new task is created on ``target_date``.
+
+        Returns:
+            The new task, which has its own ID.
+
+        Raises:
+            EntryNotFoundError: If no entry has this ID.
+            InvalidDateError: If ``target_date`` is not a date or is
+                already the day of the task.
+            InvalidStateTransitionError: If the entry is not a task or
+                is not ``TODO``.
+        """
+        _check_date(target_date)
+        # Log cible enregistré seulement si la migration réussit.
+        target = self._daily_logs.get(target_date, DailyLog(target_date))
+        new_task = self._migrate_one(entry_id, target)
+        self._daily_logs[target_date] = target
+        return new_task
+
+    def migrate_task_to_month(
+        self, entry_id: str, year: int, month: int
+    ) -> Task:
+        """Migrate a task to a monthly log.
+
+        Returns:
+            The new task, which has its own ID.
+
+        Raises:
+            EntryNotFoundError: If no entry has this ID.
+            InvalidDateError: If the month is invalid or is already the
+                monthly log of the task.
+            InvalidStateTransitionError: If the entry is not a task or
+                is not ``TODO``.
+        """
+        with _log_validation_errors("migrate task"):
+            target = MonthlyLog(year, month)
+        key = (target.year, target.month)
+        target = self._monthly_logs.get(key, target)
+        new_task = self._migrate_one(entry_id, target)
+        self._monthly_logs[key] = target
+        return new_task
+
+    def migrate_day(self, source_date: date, target_date: date) -> list[Task]:
+        """Migrate every pending task of a day to another day.
+
+        Returns:
+            The new tasks, empty if nothing was pending.
+
+        Raises:
+            InvalidDateError: If a date is invalid or both are the same.
+        """
+        _check_date(source_date)
+        _check_date(target_date)
+        if source_date == target_date:
+            logger.error("Cannot migrate %s to itself.", source_date)
+            raise InvalidDateError("Source and target days are the same.")
+        source = self._daily_logs.get(source_date)
+        if source is None or not source.pending_tasks():
+            return []
+        return self._migrate_all(source, self.get_daily_log(target_date))
+
+    def migrate_month(self, year: int, month: int) -> list[Task]:
+        """Migrate every pending task of a monthly log to the next month.
+
+        Tasks of the daily logs of the month are not concerned.
+
+        Returns:
+            The new tasks, empty if nothing was pending.
+
+        Raises:
+            InvalidDateError: If ``year`` and ``month`` are not a valid month.
+        """
+        with _log_validation_errors("migrate month"):
+            wanted = MonthlyLog(year, month)
+        source = self._monthly_logs.get((wanted.year, wanted.month))
+        if source is None or not source.pending_tasks():
+            return []
+        return self._migrate_all(
+            source, self.get_monthly_log(*source.next_month())
+        )
+
     def delete_entry(self, entry_id: str) -> Entry:
         """Delete the entry with the given ID and return it.
 
@@ -253,6 +343,31 @@ class BulletJournal:
             log.label,
         )
         return entry
+
+    def _migrate_one(self, entry_id: str, target: BaseLog) -> Task:
+        """Migrate one task to ``target`` and log the result."""
+        source = self._find_log(entry_id)
+        try:
+            new_task = migrate_task(source, target, entry_id)
+        except BujoError as error:
+            logger.error("Cannot migrate entry '%s': %s", entry_id, error)
+            raise
+        logger.info(
+            "Migrated task '%s' (%s) from %s to %s (%s).",
+            new_task.name,
+            entry_id,
+            source.label,
+            target.label,
+            new_task.id,
+        )
+        return new_task
+
+    def _migrate_all(self, source: BaseLog, target: BaseLog) -> list[Task]:
+        """Migrate every pending task of ``source``, in order."""
+        return [
+            self._migrate_one(task.id, target)
+            for task in source.pending_tasks()
+        ]
 
     def _change_task_status(
         self, entry_id: str, action: str, past_tense: str
