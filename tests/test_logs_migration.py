@@ -11,6 +11,7 @@ from bujo.exceptions import (
     EmptyNameError,
     EntryNotFoundError,
     InvalidDateError,
+    InvalidSignifierError,
     InvalidStateTransitionError,
     ValidationError,
 )
@@ -849,3 +850,37 @@ class TestMigrationInJournal:
         with pytest.raises(InvalidDateError):
             journal.migrate_month(9999, 12)
         assert last.status is TaskStatus.TODO
+
+
+class TestSignifiersInJournal:
+    """Tests for signifiers through the journal."""
+
+    def test_add_and_remove(
+        self, journal: BulletJournal, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Signifiers are updated by entry ID and logged."""
+        caplog.set_level(logging.INFO, logger=LOGGER_NAME)
+        note = journal.add_note("N", log_date=DAY)
+        assert journal.add_signifier(note.id, Signifier.IDEA) is note
+        assert note.signifiers == {Signifier.IDEA}
+        assert journal.remove_signifier(note.id, Signifier.IDEA) is note
+        assert note.signifiers == frozenset()
+        messages = [r.getMessage() for r in caplog.records]
+        assert f"Added signifier IDEA to 'N' ({note.id})." in messages
+        assert f"Removed signifier IDEA from 'N' ({note.id})." in messages
+
+    @pytest.mark.parametrize("action", ["add_signifier", "remove_signifier"])
+    def test_errors(
+        self,
+        journal: BulletJournal,
+        caplog: pytest.LogCaptureFixture,
+        action: str,
+    ) -> None:
+        """Unknown IDs and invalid signifiers are refused and logged."""
+        task = journal.add_task("A", log_date=DAY)
+        with pytest.raises(InvalidSignifierError):
+            getattr(journal, action)(task.id, "*")
+        with pytest.raises(EntryNotFoundError):
+            getattr(journal, action)("missing", Signifier.PRIORITY)
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert len(errors) == 2

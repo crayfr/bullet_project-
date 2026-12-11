@@ -15,7 +15,7 @@ from bujo.exceptions import (
 )
 from bujo.logs import BaseLog, DailyLog, MonthlyLog
 from bujo.logs.migration import migrate_task
-from bujo.models import Entry, Event, Note, Task
+from bujo.models import Entry, Event, Note, Signifier, Task
 
 logger = logging.getLogger(__name__)
 
@@ -214,6 +214,42 @@ class BulletJournal:
                 is not ``DONE``.
         """
         return self._change_task_status(entry_id, "reopen", "Reopened")
+
+    def add_signifier(self, entry_id: str, signifier: Signifier) -> Entry:
+        """Add a signifier (priority, idea) to an entry and return it.
+
+        Raises:
+            EntryNotFoundError: If no entry has this ID.
+            InvalidSignifierError: If ``signifier`` is not a ``Signifier``.
+        """
+        entry = self.get_entry(entry_id)
+        with _log_validation_errors("add signifier"):
+            entry.add_signifier(signifier)
+        logger.info(
+            "Added signifier %s to '%s' (%s).",
+            signifier.name,
+            entry.name,
+            entry_id,
+        )
+        return entry
+
+    def remove_signifier(self, entry_id: str, signifier: Signifier) -> Entry:
+        """Remove a signifier from an entry, if present, and return it.
+
+        Raises:
+            EntryNotFoundError: If no entry has this ID.
+            InvalidSignifierError: If ``signifier`` is not a ``Signifier``.
+        """
+        entry = self.get_entry(entry_id)
+        with _log_validation_errors("remove signifier"):
+            entry.remove_signifier(signifier)
+        logger.info(
+            "Removed signifier %s from '%s' (%s).",
+            signifier.name,
+            entry.name,
+            entry_id,
+        )
+        return entry
 
     def migrate_task(self, entry_id: str, target_date: date) -> Task:
         """Migrate a task to the daily log of another day.
