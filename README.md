@@ -81,6 +81,37 @@ except EntryNotFoundError as error:
     print(error)
 ```
 
+## Sauvegarde et rechargement (JSON)
+
+Le journal se sauvegarde dans un fichier **JSON** lisible (jamais avec
+`pickle`) :
+
+```python
+from bujo.exceptions import PersistenceError
+from bujo.persistence import JsonStorage
+
+storage = JsonStorage("data/journal.json")
+storage.save(journal)          # écriture atomique, fichier en lecture privée (600)
+
+journal = storage.load()       # IDs, statuts, signifiants et dates restaurés
+
+try:
+    JsonStorage("corrompu.json").load()
+except PersistenceError as error:
+    print(error)               # fichier absent, JSON invalide ou falsifié
+```
+
+Garanties de sécurité :
+
+- **validation stricte au chargement** : format et version du fichier, champs
+  obligatoires, aucun champ inconnu, types, dates ISO, statuts et signifiants
+  connus, IDs uniques ; toute anomalie lève `PersistenceError` en indiquant
+  l'emplacement exact (ex. `daily_logs[1].entries[0].status`) ;
+- **JSON strict** : `NaN`/`Infinity` et clés dupliquées refusés ;
+- **écriture atomique** (fichier temporaire puis `os.replace`) : un plantage
+  pendant la sauvegarde ne corrompt jamais le fichier précédent ;
+- fichier limité à 10 Mio, encodé en UTF-8, extension `.json` obligatoire.
+
 ## Rapid Logging
 
 | Symbole | Signification |

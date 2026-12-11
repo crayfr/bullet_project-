@@ -1,0 +1,580 @@
+"""Tests for the secure JSON persistence of the journal."""
+
+import copy
+import json
+import os
+import stat
+from collections.abc import Callable, Iterator
+from datetime import date, datetime, time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bujo.exceptions import BujoError, PersistenceError
+from bujo.journal import BulletJournal
+from bujo.logging_config import (
+    DEBUG_LOG_FILENAME,
+    ERROR_LOG_FILENAME,
+    reset_logging,
+    setup_logging,
+)
+from bujo.models import Event, Note, Signifier, Task, TaskStatus
+from bujo.persistence import (
+    FORMAT_NAME,
+    FORMAT_VERSION,
+    JsonStorage,
+    entry_from_dict,
+    journal_from_dict,
+    journal_to_dict,
+)
+from bujo.persistence import json_storage
+
+MONDAY: date = date(2026, 12, 7)
+TUESDAY: date = date(2026, 12, 8)
+
+Document = dict[str, Any]
+
+
+def _snapshot(journal: BulletJournal) -> list[list[dict[str, Any]]]:
+    """Return the serialized entries of every daily log, in order."""
+    return [
+        [entry.to_dict() for entry in daily_log.entries]
+        for daily_log in journal.daily_logs
+    ]
+
+
+@pytest.fixture
+def journal() -> BulletJournal:
+    """Build a journal using every entry type and task status."""
+    journal = BulletJournal()
+    revise = journal.add_task("Réviser Python", "Chapitre POO", MONDAY)
+    revise.add_signifier(Signifier.PRIORITY)
+    journal.complete_task(revise.id)
+    old = journal.add_task("Vieille idée", log_date=MONDAY)
+    journal.cancel_task(old.id)
+    journal.add_task("Courses", log_date=TUESDAY)
+    journal.add_event(
+        "Partiel", date(2026, 12, 15), "Amphi A", time(9, 30), TUESDAY
+    )
+    journal.add_event("Anniversaire", date(2026, 12, 20), log_date=TUESDAY)
+    note = journal.add_note("Idée", "Ajouter une CLI", TUESDAY)
+    note.add_signifier(Signifier.IDEA)
+    return journal
+
+
+@pytest.fixture
+def document(journal: BulletJournal) -> Document:
+    """Return a valid serialized document of the sample journal."""
+    return journal_to_dict(journal)
+
+
+@pytest.fixture
+def storage(tmp_path: Path) -> JsonStorage:
+    """Return a storage pointing to a file in a temporary directory."""
+    return JsonStorage(tmp_path / "journal.json")
+
+
+@pytest.fixture
+def log_dir(tmp_path: Path) -> Iterator[Path]:
+    """Enable file logging in a temporary directory."""
+    directory = tmp_path / "logs"
+    setup_logging(directory)
+    yield directory
+    reset_logging()
+
+
+def _write(storage: JsonStorage, content: str | bytes) -> None:
+    """Write raw content to the storage file, bypassing ``save``."""
+    if isinstance(content, bytes):
+        storage.path.write_bytes(content)
+    else:
+        storage.path.write_text(content, encoding="utf-8")
+
+
+def _first_entry(document: Document) -> dict[str, Any]:
+    """Return the first serialized entry of the document."""
+    return document["daily_logs"][0]["entries"][0]
+
+
+def _event_entry(document: Document) -> dict[str, Any]:
+    """Return the serialized ``Partiel`` event of the document."""
+    return document["daily_logs"][1]["entries"][1]
+
+
+# ---------------------------------------------------------------------------
+# Round trip
+# ---------------------------------------------------------------------------
+
+
+class TestRoundTrip:
+    """Saving then loading gives back an identical journal."""
+
+    def test_save_then_load_restores_everything(
+        self, journal: BulletJournal, storage: JsonStorage
+    ) -> None:
+        """IDs, dates, statuses, signifiers and events are preserved."""
+        storage.save(journal)
+        loaded = storage.load()
+
+        assert loaded is not journal
+        assert _snapshot(loaded) == _snapshot(journal)
+
+    def test_loaded_objects_have_the_right_types(
+        self, journal: BulletJournal, storage: JsonStorage
+    ) -> None:
+        """Each entry is rebuilt with its concrete class and values."""
+        storage.save(journal)
+        loaded = storage.load()
+
+        monday, tuesday = loaded.daily_logs
+        revise, old = monday.entries
+        assert isinstance(revise, Task) and revise.status is TaskStatus.DONE
+        assert Signifier.PRIORITY in revise.signifiers
+        assert old.status is TaskStatus.CANCELLED
+        exam = tuesday.entries[1]
+        assert isinstance(exam, Event)
+        assert exam.event_time == time(9, 30)
+        assert isinstance(tuesday.entries[3], Note)
+
+    def test_loaded_journal_is_fully_usable(
+        self, journal: BulletJournal, storage: JsonStorage
+    ) -> None:
+        """Operations by ID keep working on the reloaded journal."""
+        storage.save(journal)
+        loaded = storage.load()
+
+        pending = loaded.pending_tasks()
+        assert [task.name for task in pending] == ["Courses"]
+        loaded.complete_task(pending[0].id)
+        assert loaded.pending_tasks() == []
+
+    def test_empty_journal_round_trip(self, storage: JsonStorage) -> None:
+        """An empty journal can be saved and reloaded."""
+        storage.save(BulletJournal())
+        assert storage.load().daily_logs == []
+
+    def test_second_save_replaces_the_first(
+        self, journal: BulletJournal, storage: JsonStorage
+    ) -> None:
+        """Saving again overwrites the previous content."""
+        storage.save(BulletJournal())
+        storage.save(journal)
+        assert _snapshot(storage.load()) == _snapshot(journal)
+
+    def test_document_is_json_serializable(self, document: Document) -> None:
+        """The document goes through ``json`` without loss."""
+        assert json.loads(json.dumps(document)) == document
+
+    def test_document_envelope(self, document: Document) -> None:
+        """The document carries its format name, version and save time."""
+        assert document["format"] == FORMAT_NAME
+        assert document["version"] == FORMAT_VERSION
+        datetime.fromisoformat(document["saved_at"])
+        dates = [log["date"] for log in document["daily_logs"]]
+        assert dates == ["2026-12-07", "2026-12-08"]
+
+
+# ---------------------------------------------------------------------------
+# File handling and security
+# ---------------------------------------------------------------------------
+
+
+class TestFileHandling:
+    """Behaviour of ``JsonStorage`` on the file system."""
+
+    def test_file_is_readable_json_in_utf8(
+        self, journal: BulletJournal, storage: JsonStorage
+    ) -> None:
+        """Accents are written as is, in a human-readable JSON file."""
+        storage.save(journal)
+        content = storage.path.read_text(encoding="utf-8")
+        assert "Réviser Python" in content
+        assert json.loads(content)["format"] == FORMAT_NAME
+
+    def test_file_is_private_to_its_owner(
+        self, journal: BulletJournal, storage: JsonStorage
+    ) -> None:
+        """The saved file is only readable and writable by its owner."""
+        storage.save(journal)
+        mode = stat.S_IMODE(storage.path.stat().st_mode)
+        assert mode == json_storage.FILE_PERMISSIONS
+
+    def test_parent_directories_are_created(self, tmp_path: Path) -> None:
+        """Saving into a missing directory creates it."""
+        storage = JsonStorage(tmp_path / "a" / "b" / "journal.json")
+        storage.save(BulletJournal())
+        assert storage.exists()
+
+    def test_no_temporary_file_is_left(
+        self, journal: BulletJournal, storage: JsonStorage
+    ) -> None:
+        """Only the final file remains after a save."""
+        storage.save(journal)
+        assert os.listdir(storage.path.parent) == ["journal.json"]
+
+    def test_exists_and_path(self, storage: JsonStorage) -> None:
+        """``exists`` is false before the first save, true after."""
+        assert storage.path.name == "journal.json"
+        assert not storage.exists()
+        storage.save(BulletJournal())
+        assert storage.exists()
+
+    @pytest.mark.parametrize(
+        "name", ["journal.txt", "journal.pkl", "journal", "journal.json.bak"]
+    )
+    def test_non_json_extension_is_refused(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        """Only ``.json`` files can be used."""
+        with pytest.raises(PersistenceError, match=r"\.json extension"):
+            JsonStorage(tmp_path / name)
+
+    def test_extension_check_ignores_case(self, tmp_path: Path) -> None:
+        """``.JSON`` is accepted."""
+        assert JsonStorage(tmp_path / "JOURNAL.JSON").path.suffix == ".JSON"
+
+    def test_failed_save_keeps_previous_file(
+        self,
+        journal: BulletJournal,
+        storage: JsonStorage,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """If the final move fails, the old save and folder stay clean."""
+        storage.save(journal)
+        before = storage.path.read_text(encoding="utf-8")
+
+        def broken_replace(src: Any, dst: Any) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(json_storage.os, "replace", broken_replace)
+        with pytest.raises(PersistenceError, match="disk full"):
+            storage.save(BulletJournal())
+        assert storage.path.read_text(encoding="utf-8") == before
+        assert os.listdir(storage.path.parent) == ["journal.json"]
+
+    def test_save_into_unusable_directory_fails(
+        self, tmp_path: Path
+    ) -> None:
+        """A parent path that is a file makes the save fail cleanly."""
+        blocker = tmp_path / "not_a_dir"
+        blocker.write_text("x", encoding="utf-8")
+        storage = JsonStorage(blocker / "journal.json")
+        with pytest.raises(PersistenceError, match="Cannot save"):
+            storage.save(BulletJournal())
+
+    def test_missing_file(self, storage: JsonStorage) -> None:
+        """Loading a file that does not exist raises PersistenceError."""
+        with pytest.raises(PersistenceError, match="No journal file"):
+            storage.load()
+
+    def test_directory_instead_of_file(self, tmp_path: Path) -> None:
+        """A directory named like the file is not loaded."""
+        (tmp_path / "journal.json").mkdir()
+        with pytest.raises(PersistenceError, match="No journal file"):
+            JsonStorage(tmp_path / "journal.json").load()
+
+    def test_too_large_file_is_refused_before_reading(
+        self,
+        storage: JsonStorage,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Files above the size limit are rejected."""
+        storage.save(BulletJournal())
+        monkeypatch.setattr(json_storage, "MAX_FILE_SIZE", 10)
+        with pytest.raises(PersistenceError, match="too large"):
+            storage.load()
+
+    def test_unreadable_file(
+        self,
+        storage: JsonStorage,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An OS error while reading becomes a PersistenceError."""
+        storage.save(BulletJournal())
+
+        def broken_read(self: Path, encoding: str) -> str:
+            raise PermissionError("permission denied")
+
+        monkeypatch.setattr(Path, "read_text", broken_read)
+        with pytest.raises(PersistenceError, match="Cannot read"):
+            storage.load()
+
+    def test_not_utf8(self, storage: JsonStorage) -> None:
+        """Bytes that are not UTF-8 are refused."""
+        _write(storage, b"\xff\xfe\x00{}")
+        with pytest.raises(PersistenceError, match="UTF-8"):
+            storage.load()
+
+    @pytest.mark.parametrize(
+        "content", ["", "{", "not json", "{'format': 1}", "[1, 2,]"]
+    )
+    def test_malformed_json(self, storage: JsonStorage, content: str) -> None:
+        """Syntactically invalid JSON is refused."""
+        _write(storage, content)
+        with pytest.raises(PersistenceError, match="not valid JSON"):
+            storage.load()
+
+    @pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+    def test_non_standard_constants_are_refused(
+        self, storage: JsonStorage, constant: str
+    ) -> None:
+        """``NaN`` and ``Infinity`` are not accepted."""
+        _write(storage, f'{{"version": {constant}}}')
+        with pytest.raises(PersistenceError, match="Invalid JSON value"):
+            storage.load()
+
+    def test_duplicate_keys_are_refused(self, storage: JsonStorage) -> None:
+        """A key repeated in an object could hide a tampered value."""
+        _write(storage, '{"version": 1, "version": 2}')
+        with pytest.raises(PersistenceError, match="Duplicate JSON key"):
+            storage.load()
+
+    def test_pickle_payload_is_just_invalid_json(
+        self, storage: JsonStorage
+    ) -> None:
+        """A pickle file is never executed: it is simply not JSON."""
+        _write(storage, b"\x80\x04\x95\x15\x00\x00\x00\x00\x00\x00\x00.")
+        with pytest.raises(PersistenceError):
+            storage.load()
+
+    def test_errors_are_bujo_errors(self, storage: JsonStorage) -> None:
+        """Callers can catch persistence errors with ``BujoError``."""
+        with pytest.raises(BujoError):
+            storage.load()
+
+
+# ---------------------------------------------------------------------------
+# Strict validation of the document
+# ---------------------------------------------------------------------------
+
+
+def _set(path: list[Any], value: Any) -> Callable[[Document], None]:
+    """Return a mutator setting ``document[path...] = value``."""
+
+    def mutate(document: Document) -> None:
+        target: Any = document
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = value
+
+    return mutate
+
+
+def _delete(path: list[Any]) -> Callable[[Document], None]:
+    """Return a mutator deleting ``document[path...]``."""
+
+    def mutate(document: Document) -> None:
+        target: Any = document
+        for key in path[:-1]:
+            target = target[key]
+        del target[path[-1]]
+
+    return mutate
+
+
+ENTRY = ["daily_logs", 0, "entries", 0]
+EVENT = ["daily_logs", 1, "entries", 1]
+
+INVALID_DOCUMENTS: dict[str, tuple[Callable[[Document], None], str]] = {
+    # Enveloppe
+    "unknown format": (_set(["format"], "other-app"), "document.format"),
+    "future version": (_set(["version"], 2), "unsupported version"),
+    "version as text": (_set(["version"], "1"), "unsupported version"),
+    "version as bool": (_set(["version"], True), "unsupported version"),
+    "missing daily_logs": (_delete(["daily_logs"]), "missing field"),
+    "extra top field": (_set(["admin"], True), "unknown field"),
+    "bad saved_at": (_set(["saved_at"], "hier"), "saved_at"),
+    "daily_logs not list": (_set(["daily_logs"], {}), "expected a list"),
+    # Logs quotidiens
+    "log not object": (_set(["daily_logs", 0], "x"), "expected an object"),
+    "log missing date": (_delete(["daily_logs", 0, "date"]), "missing"),
+    "log bad date": (_set(["daily_logs", 0, "date"], "07/12/2026"), "date"),
+    "log compact date": (
+        _set(["daily_logs", 0, "date"], "20261207"),
+        "YYYY-MM-DD",
+    ),
+    "log date not text": (
+        _set(["daily_logs", 0, "date"], 20261207),
+        "expected a string",
+    ),
+    "entries not list": (
+        _set(["daily_logs", 0, "entries"], "x"),
+        "expected a list",
+    ),
+    # Entrées : structure
+    "entry not object": (_set(ENTRY, ["x"]), "expected an object"),
+    "unknown entry type": (
+        _set([*ENTRY, "entry_type"], "reminder"),
+        "unknown entry type",
+    ),
+    "entry type as list": (
+        _set([*ENTRY, "entry_type"], ["task"]),
+        "unknown entry type",
+    ),
+    "missing name": (_delete([*ENTRY, "name"]), "missing field"),
+    "extra entry field": (_set([*ENTRY, "owner"], "x"), "unknown field"),
+    # Entrées : types et valeurs
+    "name not text": (_set([*ENTRY, "name"], 42), "expected a string"),
+    "empty name": (_set([*ENTRY, "name"], "   "), "name"),
+    "id not text": (_set([*ENTRY, "id"], None), "expected a string"),
+    "empty id": (_set([*ENTRY, "id"], ""), "ID"),
+    "description null": (_set([*ENTRY, "description"], None), "string"),
+    "category not text": (_set([*ENTRY, "category"], 3), "category"),
+    "bad created_at": (_set([*ENTRY, "created_at"], "now"), "created_at"),
+    "bad log_date": (_set([*ENTRY, "log_date"], "2026-13-01"), "log_date"),
+    "unknown status": (_set([*ENTRY, "status"], "paused"), "status"),
+    "signifiers not list": (_set([*ENTRY, "signifiers"], "*"), "list"),
+    "unknown signifier": (_set([*ENTRY, "signifiers"], ["#"]), "signifier"),
+    "bad event_date": (_set([*EVENT, "event_date"], "x"), "event_date"),
+    "bad event_time": (_set([*EVENT, "event_time"], "25:00"), "event_time"),
+    "event_time number": (_set([*EVENT, "event_time"], 930), "string"),
+    # Cohérence
+    "entry in wrong log": (
+        _set([*ENTRY, "log_date"], "2026-12-08"),
+        "does not match",
+    ),
+}
+
+
+class TestStrictValidation:
+    """Every corrupted or tampered document is refused."""
+
+    @pytest.mark.parametrize(
+        ("mutate", "message"),
+        list(INVALID_DOCUMENTS.values()),
+        ids=list(INVALID_DOCUMENTS),
+    )
+    def test_invalid_document_is_refused(
+        self,
+        document: Document,
+        mutate: Callable[[Document], None],
+        message: str,
+    ) -> None:
+        """``journal_from_dict`` raises a precise PersistenceError."""
+        mutate(document)
+        with pytest.raises(PersistenceError, match=message):
+            journal_from_dict(document)
+
+    @pytest.mark.parametrize("value", [None, [], "journal", 3])
+    def test_document_must_be_an_object(self, value: Any) -> None:
+        """The top-level JSON value must be an object."""
+        with pytest.raises(PersistenceError, match="expected an object"):
+            journal_from_dict(value)
+
+    def test_duplicate_daily_log_is_refused(self, document: Document) -> None:
+        """The same date cannot appear twice."""
+        document["daily_logs"].append(
+            {"date": "2026-12-07", "entries": []}
+        )
+        with pytest.raises(PersistenceError, match="duplicate daily log"):
+            journal_from_dict(document)
+
+    def test_duplicate_id_across_logs_is_refused(
+        self, document: Document
+    ) -> None:
+        """An ID must be unique in the whole journal."""
+        clone = copy.deepcopy(_first_entry(document))
+        clone["log_date"] = "2026-12-08"
+        document["daily_logs"][1]["entries"].append(clone)
+        with pytest.raises(PersistenceError, match="duplicate ID"):
+            journal_from_dict(document)
+
+    def test_error_message_locates_the_problem(
+        self, document: Document
+    ) -> None:
+        """The message says where the bad value is."""
+        _event_entry(document)["event_time"] = "25:00"
+        with pytest.raises(
+            PersistenceError, match=r"daily_logs\[1\]\.entries\[1\]"
+        ):
+            journal_from_dict(document)
+
+    def test_model_error_is_chained(self, document: Document) -> None:
+        """A business rule violation keeps its original cause."""
+        _first_entry(document)["name"] = ""
+        with pytest.raises(PersistenceError) as info:
+            journal_from_dict(document)
+        assert isinstance(info.value.__cause__, BujoError)
+
+    def test_tampered_file_is_refused_on_load(
+        self, journal: BulletJournal, storage: JsonStorage
+    ) -> None:
+        """A valid save edited by hand into an invalid state is refused."""
+        storage.save(journal)
+        document = json.loads(storage.path.read_text(encoding="utf-8"))
+        _first_entry(document)["status"] = "hacked"
+        _write(storage, json.dumps(document))
+        with pytest.raises(PersistenceError, match="status"):
+            storage.load()
+
+
+class TestEntryFromDict:
+    """Direct use of ``entry_from_dict`` on single entries."""
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            Task("Tâche", status=TaskStatus.MIGRATED, category="Pro"),
+            Event("Concert", date(2026, 12, 31), event_time=time(21, 0)),
+            Event("Férié", date(2026, 12, 25)),
+            Note("Note", signifiers=[Signifier.IDEA, Signifier.PRIORITY]),
+        ],
+        ids=["task", "event", "event-without-time", "note"],
+    )
+    def test_round_trip_of_each_entry_type(self, entry: Any) -> None:
+        """``entry_from_dict(entry.to_dict())`` rebuilds the same entry."""
+        rebuilt = entry_from_dict(entry.to_dict())
+        assert type(rebuilt) is type(entry)
+        assert rebuilt.to_dict() == entry.to_dict()
+
+    def test_default_location_in_message(self) -> None:
+        """Without ``where``, errors refer to ``entry``."""
+        with pytest.raises(PersistenceError, match="at entry"):
+            entry_from_dict({"entry_type": "task"})
+
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+
+
+class TestLogging:
+    """Saves and loads are traced in the log files."""
+
+    def test_success_is_traced_in_debug_log(
+        self, journal: BulletJournal, storage: JsonStorage, log_dir: Path
+    ) -> None:
+        """Save and load appear in ``debug.log``, not in ``errors.log``."""
+        storage.save(journal)
+        storage.load()
+
+        debug = (log_dir / DEBUG_LOG_FILENAME).read_text(encoding="utf-8")
+        errors = (log_dir / ERROR_LOG_FILENAME).read_text(encoding="utf-8")
+        assert "Saved journal to" in debug
+        assert "Loaded journal from" in debug
+        assert "(2 daily logs)" in debug
+        assert "journal.json" not in errors
+
+    def test_load_failure_is_traced_in_error_log(
+        self, storage: JsonStorage, log_dir: Path
+    ) -> None:
+        """A failed load is written to ``errors.log``."""
+        _write(storage, "{")
+        with pytest.raises(PersistenceError):
+            storage.load()
+
+        errors = (log_dir / ERROR_LOG_FILENAME).read_text(encoding="utf-8")
+        assert "Cannot load journal from" in errors
+
+    def test_save_failure_is_traced_in_error_log(
+        self, tmp_path: Path, log_dir: Path
+    ) -> None:
+        """A failed save is written to ``errors.log``."""
+        blocker = tmp_path / "not_a_dir"
+        blocker.write_text("x", encoding="utf-8")
+        with pytest.raises(PersistenceError):
+            JsonStorage(blocker / "journal.json").save(BulletJournal())
+
+        errors = (log_dir / ERROR_LOG_FILENAME).read_text(encoding="utf-8")
+        assert "Cannot save journal to" in errors
