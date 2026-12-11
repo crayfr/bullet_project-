@@ -22,7 +22,7 @@ from bujo.logging_config import (
     reset_logging,
     setup_logging,
 )
-from bujo.logs import DailyLog
+from bujo.logs import DailyLog, MonthlyLog
 from bujo.models import Event, Note, Task, TaskStatus
 
 
@@ -520,3 +520,73 @@ class TestTaskLifecycleInJournal:
         messages = [r.getMessage() for r in caplog.records]
         for verb in ("Completed", "Reopened", "Cancelled"):
             assert f"{verb} task 'A' ({task.id})." in messages
+
+
+class TestMonthlyLog:
+    """Tests for ``MonthlyLog``."""
+
+    def test_period(self) -> None:
+        """The log exposes its month, label and title."""
+        log = MonthlyLog(2026, 2)
+        assert (log.year, log.month) == (2026, 2)
+        assert log.label == "2026-02"
+        assert log.title == "Monthly Log — 2026-02"
+        assert log.start_date == date(2026, 2, 1)
+        assert repr(log) == "MonthlyLog(year=2026, month=2, entries=0)"
+
+    @pytest.mark.parametrize(
+        ("year", "month"),
+        [(2026, 0), (2026, 13), (0, 1), (10000, 1), ("2026", 1), (2026, 1.0)],
+    )
+    def test_invalid_month(self, year: object, month: object) -> None:
+        """An impossible month raises ``InvalidDateError``."""
+        with pytest.raises(InvalidDateError):
+            MonthlyLog(year, month)
+
+    @pytest.mark.parametrize(
+        ("year", "month", "count"),
+        [(2026, 2, 28), (2028, 2, 29), (2026, 4, 30), (2026, 12, 31)],
+    )
+    def test_days(self, year: int, month: int, count: int) -> None:
+        """Month lengths are right, leap years included."""
+        days = MonthlyLog(year, month).days
+        assert len(days) == count
+        assert days[0] == date(year, month, 1)
+        assert days[-1] == date(year, month, count)
+
+    def test_next_month(self) -> None:
+        """December is followed by January of the next year."""
+        assert MonthlyLog(2026, 11).next_month() == (2026, 12)
+        assert MonthlyLog(2026, 12).next_month() == (2027, 1)
+
+    def test_accepts_any_day_of_month_only(self) -> None:
+        """Entries of the month are stored, others are rejected."""
+        log = MonthlyLog(2026, 12)
+        task = log.add_entry(Task("A", log_date=date(2026, 12, 31)))
+        assert log.get_entry(task.id) is task
+        assert log.pending_tasks() == [task]
+        for outside in (date(2026, 11, 30), date(2025, 12, 7)):
+            with pytest.raises(InvalidDateError):
+                log.add_entry(Task("B", log_date=outside))
+
+    def test_calendar_groups_and_sorts_events(self) -> None:
+        """Events are grouped by day and sorted by time."""
+        log = MonthlyLog(2026, 12)
+        late = log.add_entry(Event("Late", DAY, event_time=time(18, 30)))
+        early = log.add_entry(Event("Early", DAY, event_time=time(9, 0)))
+        all_day = log.add_entry(Event("All day", DAY))
+        log.add_entry(Task("Not an event", log_date=DAY))
+        calendar = log.build_calendar()
+        assert list(calendar) == log.days
+        assert calendar[DAY] == [all_day, early, late]
+        assert calendar[OTHER_DAY] == []
+
+    def test_calendar_uses_event_date(self) -> None:
+        """The calendar follows ``event_date``, not ``log_date``."""
+        written_earlier = Event("A", DAY, log_date=date(2026, 11, 2))
+        other_month = Event("B", date(2027, 1, 5), log_date=DAY)
+        calendar = MonthlyLog(2026, 12).build_calendar(
+            [written_earlier, other_month]
+        )
+        assert calendar[DAY] == [written_earlier]
+        assert sum(len(events) for events in calendar.values()) == 1

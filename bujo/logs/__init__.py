@@ -2,5 +2,6 @@
 
 from bujo.logs.base_log import BaseLog
 from bujo.logs.daily_log import DailyLog
+from bujo.logs.monthly_log import MonthlyLog
 
-__all__: list[str] = ["BaseLog", "DailyLog"]
+__all__: list[str] = ["BaseLog", "DailyLog", "MonthlyLog"]
