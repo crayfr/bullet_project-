@@ -4,7 +4,13 @@ from datetime import date, time
 
 import pytest
 
-from bujo.display import EMPTY_LIST_TEXT, format_entries, format_entry
+from bujo.display import (
+    EMPTY_LIST_TEXT,
+    format_calendar,
+    format_entries,
+    format_entry,
+    format_log,
+)
 from bujo.journal import BulletJournal
 from bujo.models import Event, Note, Signifier, Task
 
@@ -71,3 +77,50 @@ class TestFormatEntries:
         assert format_entries(journal.pending_tasks()) == (
             "• Write tests\n• Push branch"
         )
+
+
+class TestFormatLog:
+    """Tests for ``format_log`` and ``format_calendar``."""
+
+    def test_daily_log_with_every_symbol(self) -> None:
+        """A full day shows each symbol in insertion order."""
+        journal = BulletJournal()
+        journal.add_task("Todo", log_date=DAY)
+        done = journal.add_task("Done", log_date=DAY)
+        moved = journal.add_task("Moved", log_date=DAY)
+        dropped = journal.add_task("Dropped", log_date=DAY)
+        journal.add_event("Review", DAY, event_time=time(18, 30), log_date=DAY)
+        note = journal.add_note("Blog", log_date=DAY)
+        journal.complete_task(done.id)
+        journal.migrate_task(moved.id, date(2026, 12, 8))
+        journal.cancel_task(dropped.id)
+        journal.add_signifier(note.id, Signifier.IDEA)
+        assert format_log(journal.get_daily_log(DAY)) == (
+            "Daily Log — 2026-12-07\n"
+            "----------------------\n"
+            "• Todo\n"
+            "× Done\n"
+            "> Moved\n"
+            "~~Dropped~~\n"
+            "○ Review (18:30)\n"
+            "! – Blog"
+        )
+
+    def test_empty_monthly_log(self) -> None:
+        """An empty monthly log still has a title."""
+        journal = BulletJournal()
+        text = format_log(journal.get_monthly_log(2026, 12))
+        assert text.splitlines()[0] == "Monthly Log — 2026-12"
+        assert text.splitlines()[-1] == EMPTY_LIST_TEXT
+
+    def test_calendar(self) -> None:
+        """Each day has its line, with or without events."""
+        journal = BulletJournal()
+        journal.add_event("Dinner", DAY, event_time=time(20, 0))
+        journal.add_event("Review", DAY, event_time=time(18, 30))
+        lines = format_calendar(
+            journal.get_month_calendar(2026, 12)
+        ).splitlines()
+        assert len(lines) == 31
+        assert lines[5] == "06 Sun"
+        assert lines[6] == "07 Mon  ○ Review (18:30), ○ Dinner (20:00)"

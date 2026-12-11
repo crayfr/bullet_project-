@@ -1,10 +1,14 @@
-"""Text rendering of entries with the Rapid Logging symbols."""
+"""Text rendering of entries and logs with the Rapid Logging symbols."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import date
 
+from bujo.logs import BaseLog
 from bujo.models import Entry, Event, Signifier, Task, TaskStatus
 
 EMPTY_LIST_TEXT: str = "No entries."
+# Noms fixes : strftime("%a") dépendrait de la langue du système.
+WEEKDAYS: tuple[str, ...] = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 
 def format_entry(entry: Entry) -> str:
@@ -46,3 +50,35 @@ def format_entries(entries: Iterable[Entry]) -> str:
     """
     lines = [format_entry(entry) for entry in entries]
     return "\n".join(lines) if lines else EMPTY_LIST_TEXT
+
+
+def format_log(log: BaseLog) -> str:
+    """Return a daily or monthly log as text: its title, then its entries.
+
+    Args:
+        log: The log to render.
+
+    Returns:
+        The title, a line of dashes and one line per entry.
+    """
+    return f"{log.title}\n{'-' * len(log.title)}\n{format_entries(log)}"
+
+
+def format_calendar(calendar: Mapping[date, Sequence[Event]]) -> str:
+    """Return a month calendar with one line per day.
+
+    Example: ``07 Mon  ○ Review (18:30), ○ Dinner (20:00)``.
+
+    Args:
+        calendar: Events grouped by day, as returned by
+            ``BulletJournal.get_month_calendar``.
+
+    Returns:
+        The formatted lines, including days without event.
+    """
+    lines = []
+    for day, events in calendar.items():
+        text = ", ".join(format_entry(event) for event in events)
+        line = f"{day.day:02d} {WEEKDAYS[day.weekday()]}  {text}"
+        lines.append(line.rstrip())
+    return "\n".join(lines)
