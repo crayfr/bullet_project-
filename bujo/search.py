@@ -1,5 +1,6 @@
 """Multi-criteria search engine for Bullet Journal entries."""
 
+import logging
 from collections.abc import Iterable
 from datetime import date
 
@@ -9,6 +10,9 @@ from bujo.models.event import Event
 from bujo.models.note import Note
 from bujo.models.task import Task, TaskStatus
 from bujo.models.validators import validate_strict_date
+
+# Traces DEBUG uniquement : errors.log reste réservé à la façade BulletJournal.
+logger = logging.getLogger(__name__)
 
 _ENTRY_TYPE_MAP: dict[str, type[Entry]] = {
     "task": Task,
@@ -107,6 +111,8 @@ def _matches_entry(
         not isinstance(entry, Task) or entry.status is not status
     ):
         return False
+    # Choix recommandé : filtrage en ET logique sur signifiers et période
+    # uniforme sur entry.log_date pour tous les types d'entrées (logs).
     if required_signifiers and not required_signifiers.issubset(
         entry.signifiers
     ):
@@ -175,7 +181,7 @@ def search_entries(
         raise InvalidDateError("start_date must not be after end_date.")
     normalized_keyword = _validate_keyword(keyword)
 
-    return [
+    results = [
         entry
         for entry in validated_entries
         if _matches_entry(
@@ -188,3 +194,9 @@ def search_entries(
             normalized_keyword=normalized_keyword,
         )
     ]
+    logger.debug(
+        "Searched %d entries, returning %d match(es).",
+        len(validated_entries),
+        len(results),
+    )
+    return results

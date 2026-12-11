@@ -1,18 +1,22 @@
 """Journal index model referencing daily, monthly, future logs and pages."""
 
+import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date
 from enum import Enum
 from typing import Any
 
-from bujo.exceptions import (
-    EmptyNameError,
-    EntryNotFoundError,
-    InvalidDateError,
-    ValidationError,
-)
+from bujo.exceptions import EntryNotFoundError, ValidationError
 from bujo.models.collection import Collection
+from bujo.models.validators import (
+    validate_non_empty_str,
+    validate_strict_date,
+    validate_year_month,
+)
+
+# Traces DEBUG uniquement : errors.log reste réservé à la façade BulletJournal.
+logger = logging.getLogger(__name__)
 
 
 class IndexKind(Enum):
@@ -58,35 +62,19 @@ def _validate_kind(kind: IndexKind) -> IndexKind:
     return kind
 
 
-def _validate_non_empty_text(value: str, field_name: str) -> str:
-    """Validate that a text field is a non-empty string."""
-    if not isinstance(value, str) or not value.strip():
-        raise EmptyNameError(
-            f"Index {field_name} must be a non-empty string."
+def _sort_key(item: IndexItem) -> tuple[int, str, str, str]:
+    """Return the canonical sort tuple for an index item."""
+    # Choix recommandé (revue PR #8) : les collections ont un UUID aléatoire
+    # en clé ; on les trie donc par titre lisible, tandis que les logs restent
+    # triés chronologiquement par leur clé ISO (YYYY / YYYY-MM / YYYY-MM-DD).
+    if item.kind is IndexKind.COLLECTION:
+        return (
+            _KIND_ORDER[item.kind],
+            item.title.casefold(),
+            item.title,
+            item.key,
         )
-    return value
-
-
-def _validate_strict_date(value: date) -> date:
-    """Validate that a value is a strict date (excluding datetime)."""
-    if not isinstance(value, date) or isinstance(value, datetime):
-        raise InvalidDateError(
-            "log_date must be a date instance (not datetime)."
-        )
-    return value
-
-
-def _validate_year_month(year: int, month: int) -> tuple[int, int]:
-    """Validate year and month integers for a monthly log key."""
-    if isinstance(year, bool) or not isinstance(year, int):
-        raise InvalidDateError("Year must be an integer.")
-    if isinstance(month, bool) or not isinstance(month, int):
-        raise InvalidDateError("Month must be an integer.")
-    if not 1 <= year <= 9999:
-        raise InvalidDateError("Year must be between 1 and 9999.")
-    if not 1 <= month <= 12:
-        raise InvalidDateError("Month must be between 1 and 12.")
-    return year, month
+    return (_KIND_ORDER[item.kind], "", "", item.key)
 
 
 class Index:
@@ -95,6 +83,10 @@ class Index:
     def __init__(self) -> None:
         """Initialize an empty Bullet Journal index."""
         self._items: dict[tuple[IndexKind, str], IndexItem] = {}
+        # Références directes aux Collection ajoutées via add_collection() :
+        # permet de refléter un renommage (collection.name = "...") sans
+        # laisser un titre obsolète dans l'index.
+        self._collections: dict[str, Collection] = {}
 
     def register(
         self,
@@ -117,14 +109,22 @@ class Index:
             EmptyNameError: If ``key`` or ``title`` is empty or blank.
         """
         validated_kind = _validate_kind(kind)
-        validated_key = _validate_non_empty_text(key, "key")
-        validated_title = _validate_non_empty_text(title, "title")
+        validated_key = validate_non_empty_str(key, "Index key")
+        validated_title = validate_non_empty_str(title, "Index title")
+        if validated_kind is IndexKind.COLLECTION:
+            self._collections.pop(validated_key, None)
         item = IndexItem(
             kind=validated_kind,
             key=validated_key,
             title=validated_title,
         )
         self._items[(validated_kind, validated_key)] = item
+        logger.debug(
+            "Registered index item (%s, %s) -> '%s'.",
+            validated_kind.value,
+            validated_key,
+            validated_title,
+        )
         return item
 
     def add_daily_log(
@@ -145,7 +145,7 @@ class Index:
             InvalidDateError: If ``log_date`` is not a strict ``date``.
             EmptyNameError: If an explicit ``title`` is empty or blank.
         """
-        validated_date = _validate_strict_date(log_date)
+        validated_date = validate_strict_date(log_date, "log_date")
         key = validated_date.isoformat()
         resolved_title = (
             f"Daily Log — {key}" if title is None else title
@@ -172,7 +172,7 @@ class Index:
             InvalidDateError: If ``year`` or ``month`` is invalid.
             EmptyNameError: If an explicit ``title`` is empty or blank.
         """
-        validated_year, validated_month = _validate_year_month(year, month)
+        validated_year, validated_month = validate_year_month(year, month)
         key = f"{validated_year:04d}-{validated_month:02d}"
         resolved_title = (
             f"Monthly Log — {key}" if title is None else title
@@ -210,11 +210,26 @@ class Index:
                 f"Expected a Collection instance, got "
                 f"{type(collection).__name__}."
             )
-        return self.register(
+        item = self.register(
             IndexKind.COLLECTION,
             collection.id,
             collection.name,
         )
+        self._collections[collection.id] = collection
+        return item
+
+    def _resolve_item(self, item: IndexItem) -> IndexItem:
+        """Sync a collection index item with its live ``Collection.name``."""
+        if item.kind is IndexKind.COLLECTION and item.key in self._collections:
+            live_name = self._collections[item.key].name
+            if item.title != live_name:
+                item = IndexItem(
+                    kind=item.kind,
+                    key=item.key,
+                    title=live_name,
+                )
+                self._items[(item.kind, item.key)] = item
+        return item
 
     def get(self, kind: IndexKind, key: str) -> IndexItem:
         """Return the index item matching ``(kind, key)``.
@@ -232,11 +247,12 @@ class Index:
         """
         validated_kind = _validate_kind(kind)
         try:
-            return self._items[(validated_kind, key)]
+            item = self._items[(validated_kind, key)]
         except KeyError:
             raise EntryNotFoundError(
                 f"No index item for ({validated_kind.value}, {key!r})."
             ) from None
+        return self._resolve_item(item)
 
     def remove(self, kind: IndexKind, key: str) -> IndexItem:
         """Remove and return the index item matching ``(kind, key)``.
@@ -254,6 +270,13 @@ class Index:
         """
         item = self.get(kind, key)
         del self._items[(item.kind, item.key)]
+        if item.kind is IndexKind.COLLECTION:
+            self._collections.pop(item.key, None)
+        logger.debug(
+            "Removed index item (%s, %s).",
+            item.kind.value,
+            item.key,
+        )
         return item
 
     def items(self, kind: IndexKind | None = None) -> list[IndexItem]:
@@ -263,7 +286,8 @@ class Index:
             kind: Optional ``IndexKind`` filter.
 
         Returns:
-            Items sorted by section order then key.
+            Items sorted by section order then title (for collections) or
+            chronological key (for logs).
 
         Raises:
             ValidationError: If ``kind`` is neither ``None`` nor an
@@ -272,16 +296,16 @@ class Index:
         if kind is not None:
             validated_kind = _validate_kind(kind)
             selected = [
-                item
+                self._resolve_item(item)
                 for item in self._items.values()
                 if item.kind is validated_kind
             ]
         else:
-            selected = list(self._items.values())
-        return sorted(
-            selected,
-            key=lambda item: (_KIND_ORDER[item.kind], item.key),
-        )
+            selected = [
+                self._resolve_item(item)
+                for item in self._items.values()
+            ]
+        return sorted(selected, key=_sort_key)
 
     def __contains__(self, key: object) -> bool:
         """Return whether a ``(kind, key)`` pair is present in the index."""

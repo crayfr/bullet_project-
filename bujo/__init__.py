@@ -13,6 +13,7 @@ from bujo.exceptions import (
 from bujo.models import (
     Collection,
     Entry,
+    EntryContainer,
     Event,
     Index,
     IndexItem,
@@ -38,6 +39,7 @@ __all__: list[str] = [
     "PersistenceError",
     "Collection",
     "Entry",
+    "EntryContainer",
     "Event",
     "Index",
     "IndexItem",
