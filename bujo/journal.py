@@ -12,7 +12,7 @@ from bujo.exceptions import (
     InvalidStateTransitionError,
     ValidationError,
 )
-from bujo.logs import DailyLog
+from bujo.logs import BaseLog, DailyLog, MonthlyLog
 from bujo.models import Entry, Event, Note, Task
 
 logger = logging.getLogger(__name__)
@@ -35,16 +35,22 @@ def _log_validation_errors(action: str) -> Iterator[None]:
 
 
 class BulletJournal:
-    """Organize daily logs and expose the user-facing operations."""
+    """Organize daily and monthly logs and expose the user operations."""
 
     def __init__(self) -> None:
         """Initialize an empty journal."""
         self._daily_logs: dict[date, DailyLog] = {}
+        self._monthly_logs: dict[tuple[int, int], MonthlyLog] = {}
 
     @property
     def daily_logs(self) -> list[DailyLog]:
         """Return the existing daily logs sorted by date."""
         return [self._daily_logs[day] for day in sorted(self._daily_logs)]
+
+    @property
+    def monthly_logs(self) -> list[MonthlyLog]:
+        """Return the existing monthly logs sorted by month."""
+        return [self._monthly_logs[key] for key in sorted(self._monthly_logs)]
 
     def get_daily_log(self, log_date: date | None = None) -> DailyLog:
         """Return the daily log of ``log_date`` (default: today).
@@ -67,6 +73,22 @@ class BulletJournal:
             self._daily_logs[day] = DailyLog(day)
             logger.debug("Created daily log %s.", day)
         return self._daily_logs[day]
+
+    def get_monthly_log(self, year: int, month: int) -> MonthlyLog:
+        """Return the monthly log of the given month.
+
+        The log is created on first access.
+
+        Raises:
+            InvalidDateError: If ``year`` and ``month`` are not a valid month.
+        """
+        with _log_validation_errors("open monthly log"):
+            monthly_log = MonthlyLog(year, month)
+        key = (monthly_log.year, monthly_log.month)
+        if key not in self._monthly_logs:
+            self._monthly_logs[key] = monthly_log
+            logger.debug("Created monthly log %s.", monthly_log.label)
+        return self._monthly_logs[key]
 
     def add_task(
         self,
@@ -116,11 +138,45 @@ class BulletJournal:
             note = Note(name, description, log_date=daily_log.log_date)
             return self._add(daily_log, note)
 
-    def get_entry(self, entry_id: str) -> Entry:
-        """Return the entry with the given ID from any daily log.
+    def add_monthly_task(
+        self,
+        name: str,
+        year: int,
+        month: int,
+        description: str = "",
+    ) -> Task:
+        """Create a task in a monthly log and return it.
+
+        Use it for a task to do during the month, without a precise day.
+        Its ``log_date`` is the first day of the month.
+        """
+        monthly_log = self.get_monthly_log(year, month)
+        with _log_validation_errors("add monthly task"):
+            task = Task(name, description, log_date=monthly_log.start_date)
+            return self._add(monthly_log, task)
+
+    def get_month_calendar(
+        self, year: int, month: int
+    ) -> dict[date, list[Event]]:
+        """Return the events of a month grouped by day.
+
+        Events are found by ``event_date`` in every log of the journal,
+        whatever the day they were written down.
 
         Raises:
-            EntryNotFoundError: If no daily log contains this ID.
+            InvalidDateError: If ``year`` and ``month`` are not a valid month.
+        """
+        with _log_validation_errors("build calendar"):
+            monthly_log = MonthlyLog(year, month)
+        return monthly_log.build_calendar(
+            entry for log in self._all_logs() for entry in log
+        )
+
+    def get_entry(self, entry_id: str) -> Entry:
+        """Return the entry with the given ID from any log.
+
+        Raises:
+            EntryNotFoundError: If no log contains this ID.
         """
         return self._find_log(entry_id).get_entry(entry_id)
 
@@ -170,26 +226,31 @@ class BulletJournal:
         """Return the tasks still to do.
 
         Args:
-            log_date: Restrict to this day; all days if ``None``.
+            log_date: Restrict to this daily log. If ``None``, return the
+                tasks of all daily logs, then of all monthly logs.
         """
         if log_date is not None:
             daily_log = self._daily_logs.get(log_date)
             return daily_log.pending_tasks() if daily_log else []
         return [
             task
-            for daily_log in self.daily_logs
-            for task in daily_log.pending_tasks()
+            for log in self._all_logs()
+            for task in log.pending_tasks()
         ]
 
-    def _add(self, daily_log: DailyLog, entry: EntryT) -> EntryT:
-        """Add ``entry`` to ``daily_log`` and log the user action."""
-        daily_log.add_entry(entry)
+    def _all_logs(self) -> list[BaseLog]:
+        """Return every log: daily logs first, then monthly logs."""
+        return [*self.daily_logs, *self.monthly_logs]
+
+    def _add(self, log: BaseLog, entry: EntryT) -> EntryT:
+        """Add ``entry`` to ``log`` and log the user action."""
+        log.add_entry(entry)
         logger.info(
             "Added %s '%s' (%s) on %s.",
             entry.entry_type,
             entry.name,
             entry.id,
-            daily_log.log_date,
+            log.label,
         )
         return entry
 
@@ -238,14 +299,14 @@ class BulletJournal:
         logger.info("%s task '%s' (%s).", past_tense, entry.name, entry_id)
         return entry
 
-    def _find_log(self, entry_id: str) -> DailyLog:
-        """Return the daily log containing ``entry_id``.
+    def _find_log(self, entry_id: str) -> BaseLog:
+        """Return the log containing ``entry_id``.
 
         Raises:
-            EntryNotFoundError: If no daily log contains this ID.
+            EntryNotFoundError: If no log contains this ID.
         """
-        for daily_log in self._daily_logs.values():
-            if entry_id in daily_log:
-                return daily_log
+        for log in self._all_logs():
+            if entry_id in log:
+                return log
         logger.error("Entry '%s' not found in the journal.", entry_id)
         raise EntryNotFoundError(f"No entry with ID '{entry_id}'.")

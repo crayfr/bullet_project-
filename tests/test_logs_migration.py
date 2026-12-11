@@ -590,3 +590,65 @@ class TestMonthlyLog:
         )
         assert calendar[DAY] == [written_earlier]
         assert sum(len(events) for events in calendar.values()) == 1
+
+
+class TestMonthlyLogInJournal:
+    """Tests for monthly logs through the journal."""
+
+    def test_monthly_log_created_once_and_sorted(
+        self, journal: BulletJournal
+    ) -> None:
+        """Monthly logs are created on demand and listed by month."""
+        january = journal.get_monthly_log(2027, 1)
+        december = journal.get_monthly_log(2026, 12)
+        assert journal.get_monthly_log(2027, 1) is january
+        assert journal.monthly_logs == [december, january]
+
+    def test_invalid_month_is_logged(
+        self, journal: BulletJournal, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An invalid month is refused, logged and creates no log."""
+        with pytest.raises(InvalidDateError):
+            journal.get_monthly_log(2026, 13)
+        with pytest.raises(InvalidDateError):
+            journal.get_month_calendar(2026, 13)
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert len(errors) == 2
+        assert journal.monthly_logs == []
+
+    def test_monthly_task_operations(self, journal: BulletJournal) -> None:
+        """A monthly task can be found, completed and deleted by ID."""
+        task = journal.add_monthly_task("Pay rent", 2026, 12, "Bank")
+        assert task.log_date == date(2026, 12, 1)
+        assert task.description == "Bank"
+        assert journal.get_entry(task.id) is task
+        journal.complete_task(task.id)
+        assert task.status is TaskStatus.DONE
+        journal.delete_entry(task.id)
+        assert len(journal.get_monthly_log(2026, 12)) == 0
+
+    def test_monthly_task_empty_name(self, journal: BulletJournal) -> None:
+        """An empty name is refused in a monthly log too."""
+        with pytest.raises(EmptyNameError):
+            journal.add_monthly_task(" ", 2026, 12)
+
+    def test_pending_tasks_include_monthly(
+        self, journal: BulletJournal
+    ) -> None:
+        """Monthly tasks follow daily ones, unless a day is given."""
+        monthly = journal.add_monthly_task("Month", 2026, 12)
+        daily = journal.add_task("Day", log_date=date(2026, 12, 1))
+        assert journal.pending_tasks() == [daily, monthly]
+        assert journal.pending_tasks(date(2026, 12, 1)) == [daily]
+
+    def test_month_calendar_gathers_daily_events(
+        self, journal: BulletJournal
+    ) -> None:
+        """Events written in any daily log appear on their own date."""
+        event = journal.add_event(
+            "Exam", OTHER_DAY, log_date=date(2026, 11, 20)
+        )
+        calendar = journal.get_month_calendar(2026, 12)
+        assert len(calendar) == 31
+        assert calendar[OTHER_DAY] == [event]
+        assert journal.monthly_logs == []
