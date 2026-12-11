@@ -2,6 +2,7 @@
 
 import json
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -15,10 +16,17 @@ from bujo.exceptions import (
     InvalidSignifierError,
     ValidationError,
 )
+from bujo.logging_config import (
+    DEBUG_LOG_FILENAME,
+    ERROR_LOG_FILENAME,
+    reset_logging,
+    setup_logging,
+)
 from bujo.logs import DailyLog
 from bujo.models import (
     Collection,
     Entry,
+    EntryContainer,
     Event,
     Index,
     IndexItem,
@@ -42,14 +50,19 @@ class TestCollection:
     def test_top_level_export_and_uuid_defaults(self) -> None:
         """Export ``Collection`` at top level and assign a UUID4 by default."""
         assert bujo.Collection is Collection
+        assert bujo.EntryContainer is EntryContainer
+        with pytest.raises(TypeError):
+            EntryContainer()  # type: ignore[abstract]
         first = Collection("Reading list")
         second = Collection("Groceries")
+        assert isinstance(first, EntryContainer)
         assert first.id != second.id
         assert UUID(first.id).version == 4
         assert first.name == "Reading list"
         assert first.description == ""
         assert isinstance(first.created_at, datetime)
         assert first.entries == []
+        assert first.entry_ids == []
 
     def test_explicit_metadata_and_read_only_properties(self) -> None:
         """Preserve explicit metadata and forbid mutating read-only fields."""
@@ -162,7 +175,7 @@ class TestCollection:
             col.get_tasks("done")  # type: ignore[arg-type]
 
     def test_to_dict_is_json_serializable(self) -> None:
-        """Serialize collection metadata and nested entries to JSON."""
+        """Serialize collection metadata and referenced entry IDs to JSON."""
         col = Collection(
             name="Reading",
             description="Tech books",
@@ -176,13 +189,14 @@ class TestCollection:
             created_at=FIXED_CREATED_AT,
         )
         col.add_entry(note)
+        assert col.entry_ids == ["note-1"]
         payload = col.to_dict()
         assert payload == {
             "id": "col-read",
             "name": "Reading",
             "description": "Tech books",
             "created_at": "2026-12-10T09:00:00",
-            "entries": [note.to_dict()],
+            "entry_ids": ["note-1"],
         }
         assert json.loads(json.dumps(payload)) == payload
 
@@ -327,6 +341,31 @@ class TestIndex:
             ]
         }
         assert json.loads(json.dumps(payload)) == payload
+
+    def test_collection_rename_sync_and_title_sorting(self) -> None:
+        """Sync renamed collections live and sort collections by title."""
+        index = Index()
+        col_z = Collection("Zéro", collection_id="000-uuid")
+        col_a = Collection("alpha", collection_id="fff-uuid")
+        col_b = Collection("Lecture", collection_id="mmm-uuid")
+
+        index.add_collection(col_z)
+        index.add_collection(col_a)
+        index.add_collection(col_b)
+        index.register(IndexKind.COLLECTION, "static-id", "Bêta")
+
+        # Renaming col_b updates the index dynamically on every read path.
+        col_b.name = "Livres 2027"
+        assert index.get(IndexKind.COLLECTION, "mmm-uuid").title == (
+            "Livres 2027"
+        )
+        titles = [item.title for item in index.items(IndexKind.COLLECTION)]
+        assert titles == ["alpha", "Bêta", "Livres 2027", "Zéro"]
+        assert index.to_dict()["items"][2]["title"] == "Livres 2027"
+
+        removed = index.remove(IndexKind.COLLECTION, "mmm-uuid")
+        assert removed.key == "mmm-uuid"
+        assert len(index.items(IndexKind.COLLECTION)) == 3
 
 
 class TestSearchEntries:
@@ -515,3 +554,40 @@ class TestSearchEntries:
         """Raise ``ValidationError`` when ``entries`` is invalid."""
         with pytest.raises(ValidationError):
             search_entries(bad_entries)
+
+
+class TestDebugLogging:
+    """Tests ensuring Collection, Index, and search log only at DEBUG."""
+
+    def test_operations_logged_to_debug_only(self, tmp_path: Path) -> None:
+        """Trace collection, index, and search actions in ``debug.log``."""
+        log_dir = tmp_path / "logs"
+        setup_logging(log_dir)
+        try:
+            col = Collection("Reading")
+            col.name = "Books"
+            note = Note("Clean Code", log_date=DAY_3)
+            col.add_entry(note)
+            search_entries(col, keyword="clean")
+            col.remove_entry(note.id)
+
+            index = Index()
+            index.add_collection(col)
+            index.remove(IndexKind.COLLECTION, col.id)
+        finally:
+            reset_logging()
+
+        debug_text = (log_dir / DEBUG_LOG_FILENAME).read_text(
+            encoding="utf-8"
+        )
+        error_text = (log_dir / ERROR_LOG_FILENAME).read_text(
+            encoding="utf-8"
+        )
+        assert "Created collection 'Reading'" in debug_text
+        assert "Renamed collection 'Reading'" in debug_text
+        assert "Added note 'Clean Code'" in debug_text
+        assert "Searched 1 entries, returning 1 match(es)." in debug_text
+        assert "Removed note 'Clean Code'" in debug_text
+        assert "Registered index item (collection" in debug_text
+        assert "Removed index item (collection" in debug_text
+        assert error_text == ""
