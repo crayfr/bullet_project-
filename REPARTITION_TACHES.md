@@ -113,31 +113,31 @@ bullet_project-/
 **Responsabilité** : Concevoir et garantir la fiabilité du cœur objet (héritage, encapsulation, identifiants uniques, transitions d'état), les collections/index et le moteur de recherche.
 
 #### Phase 0 — Cadrage & Interfaces
-- [ ] Lire les ressources sur le Bullet Journal (Thibierge, Clairefontaine) et valider le diagramme de classes avec Radouane et Talal.
-- [ ] Définir les signatures publiques de `Entry`, `Task`, `Event`, `Note` et des exceptions pour débloquer rapidement le Pôle B.
+- [x] Lire les ressources sur le Bullet Journal (Thibierge, Clairefontaine) et valider le diagramme de classes avec Radouane et Talal.
+- [x] Définir les signatures publiques de `Entry`, `Task`, `Event`, `Note` et des exceptions pour débloquer rapidement le Pôle B.
 
 #### Niveau 1 — Socle (obligatoire)
-- [ ] Créer `bujo/exceptions.py` avec les exceptions métier dédiées :
+- [x] Créer `bujo/exceptions.py` avec les exceptions métier dédiées :
   - `BujoError` (classe mère),
   - `EntryNotFoundError`,
   - `EmptyNameError`,
   - `InvalidDateError`,
   - `InvalidStateTransitionError` (ex. terminer une tâche abandonnée, migrer une note),
   - `InvalidSignifierError` / `PersistenceError` (en lien avec Talal).
-- [ ] Implémenter `bujo/models/entry.py` : classe abstraite `Entry` (`abc.ABC`) avec identifiant unique (`uuid4`), `name` (non vide), `description`, `created_at`, `log_date`, catégorie/collection optionnelle, encapsulation (`@property` + validation).
-- [ ] Implémenter `bujo/models/task.py` : `TaskStatus` (`Enum`) et classe `Task(Entry)` gérant tout le cycle de vie (`TODO`, `DONE`, `MIGRATED`, `SCHEDULED`, `CANCELLED`) et la table des transitions autorisées/interdites.
-- [ ] Implémenter `bujo/models/event.py` (`Event(Entry)` avec `event_date` et `event_time` optionnelle) et `bujo/models/note.py` (`Note(Entry)`).
-- [ ] Écrire `tests/test_models.py` : création, unicité des IDs, validations (nom vide, dates invalides), toutes les transitions d'état valides et interdites.
+- [x] Implémenter `bujo/models/entry.py` : classe abstraite `Entry` (`abc.ABC`) avec identifiant unique (`uuid4`), `name` (non vide), `description`, `created_at`, `log_date`, catégorie/collection optionnelle, encapsulation (`@property` + validation).
+- [x] Implémenter `bujo/models/task.py` : `TaskStatus` (`Enum`) et classe `Task(Entry)` gérant tout le cycle de vie (`TODO`, `DONE`, `MIGRATED`, `SCHEDULED`, `CANCELLED`) et la table des transitions autorisées/interdites.
+- [x] Implémenter `bujo/models/event.py` (`Event(Entry)` avec `event_date` et `event_time` optionnelle) et `bujo/models/note.py` (`Note(Entry)`).
+- [x] Écrire `tests/test_models.py` : création, unicité des IDs, validations (nom vide, dates invalides), toutes les transitions d'état valides et interdites.
 
 #### Niveau 2 — Méthode Bullet Journal (attendu)
-- [ ] Ajouter la gestion des **signifiants** (`Signifier` : `PRIORITY` `*`, `IDEA` `!`) sur les entrées (ajout, retrait, validation, absence de doublon).
-- [ ] Compléter `tests/test_models.py` pour couvrir les signifiants et les comportements polymorphiques.
+- [x] Ajouter la gestion des **signifiants** (`Signifier` : `PRIORITY` `*`, `IDEA` `!`) sur les entrées (ajout, retrait, validation, absence de doublon).
+- [x] Compléter `tests/test_models.py` pour couvrir les signifiants et les comportements polymorphiques.
 
 #### Niveau 3 — Aller plus loin (valorisé)
-- [ ] Implémenter `bujo/models/collection.py` : pages thématiques libres (liste de lecture, projet, courses…) permettant d'ajouter, retirer et lister des entrées.
-- [ ] Implémenter `bujo/models/index.py` : table des matières référençant chaque log (Daily, Monthly, Future) et chaque collection.
-- [ ] Implémenter `bujo/search.py` : recherche d'entrées par type (`Task`/`Event`/`Note`), par état, par signifiant, par période (`start_date`..`end_date`) et par mot-clé (nom/description), combinables.
-- [ ] Écrire `tests/test_collections_search.py` et atteindre **> 90 %** de couverture sur `models/`, `exceptions.py` et `search.py`.
+- [x] Implémenter `bujo/models/collection.py` : pages thématiques libres (liste de lecture, projet, courses…) permettant d'ajouter, retirer et lister des entrées.
+- [x] Implémenter `bujo/models/index.py` : table des matières référençant chaque log (Daily, Monthly, Future) et chaque collection.
+- [x] Implémenter `bujo/search.py` : recherche d'entrées par type (`Task`/`Event`/`Note`), par état, par signifiant, par période (`start_date`..`end_date`) et par mot-clé (nom/description), combinables.
+- [x] Écrire `tests/test_collections_search.py` et atteindre **> 90 %** de couverture sur `models/`, `exceptions.py` et `search.py`.
 
 #### Bonus & Finalisation
 - [ ] Relire les Pull Requests de Radouane et Talal.

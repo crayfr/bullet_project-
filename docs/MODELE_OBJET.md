@@ -76,9 +76,53 @@ classDiagram
         +entry_type: str
     }
 
+    class Collection {
+        +id: str
+        +name: str
+        +description: str
+        +created_at: datetime
+        +entries: list~Entry~
+        +add_entry(entry: Entry) Entry
+        +get_entry(entry_id: str) Entry
+        +remove_entry(entry_id: str) Entry
+        +find_by_name(name: str) list~Entry~
+        +get_tasks(status: TaskStatus | None) list~Task~
+        +to_dict() dict~str, Any~
+    }
+
+    class IndexKind {
+        <<enumeration>>
+        FUTURE
+        MONTHLY
+        DAILY
+        COLLECTION
+    }
+
+    class IndexItem {
+        +kind: IndexKind
+        +key: str
+        +title: str
+        +to_dict() dict~str, str~
+    }
+
+    class Index {
+        +register(kind: IndexKind, key: str, title: str) IndexItem
+        +add_daily_log(log_date: date, title: str | None) IndexItem
+        +add_monthly_log(year: int, month: int, title: str | None) IndexItem
+        +add_future_log(title: str) IndexItem
+        +add_collection(collection: Collection) IndexItem
+        +get(kind: IndexKind, key: str) IndexItem
+        +remove(kind: IndexKind, key: str) IndexItem
+        +items(kind: IndexKind | None) list~IndexItem~
+        +to_dict() dict~str, Any~
+    }
+
     Entry <|-- Task
     Entry <|-- Event
     Entry <|-- Note
+    Collection o-- Entry
+    Index *-- IndexItem
+    IndexItem --> IndexKind
 ```
 
 ---
@@ -140,3 +184,28 @@ Format dictionnaire standard retourné par `entry.to_dict()` (100 % compatible `
 ```
 
 Pour un `Event`, les clés spécifiques sont `"event_date": "2026-12-04"` et `"event_time": "18:30:00"` (ou `null`). En cas de JSON corrompu ou invalide au chargement, lever `PersistenceError` (ou une sous-classe de `ValidationError`).
+
+Format retourné par `collection.to_dict()` (Niveau 3) :
+
+```json
+{
+  "id": "a1b2c3d4-0000-4000-8000-000000000001",
+  "name": "Liste de lecture",
+  "description": "Ouvrages Python et architecture",
+  "created_at": "2026-12-10T09:00:00",
+  "entries": []
+}
+```
+
+Format retourné par `index.to_dict()` (Niveau 3) :
+
+```json
+{
+  "items": [
+    {"kind": "future", "key": "future", "title": "Future Log"},
+    {"kind": "monthly", "key": "2026-12", "title": "Monthly Log — 2026-12"},
+    {"kind": "daily", "key": "2026-12-10", "title": "Daily Log — 2026-12-10"},
+    {"kind": "collection", "key": "a1b2c3d4-0000-4000-8000-000000000001", "title": "Liste de lecture"}
+  ]
+}
+```
