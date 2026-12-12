@@ -93,7 +93,7 @@ from bujo.persistence import JsonStorage
 storage = JsonStorage("data/journal.json")
 storage.save(journal)          # écriture atomique, fichier en lecture privée (600)
 
-journal = storage.load()       # IDs, statuts, signifiants et dates restaurés
+journal = storage.load()       # Daily Logs et Monthly Logs restaurés à l'identique
 
 try:
     JsonStorage("corrompu.json").load()
@@ -111,6 +111,12 @@ Garanties de sécurité :
 - **écriture atomique** (fichier temporaire puis `os.replace`) : un plantage
   pendant la sauvegarde ne corrompt jamais le fichier précédent ;
 - fichier limité à 10 Mio, encodé en UTF-8, extension `.json` obligatoire.
+
+Contenu du fichier : les **Daily Logs** (`daily_logs`) et les **Monthly Logs**
+(`monthly_logs`), avec toutes leurs entrées. Le fichier porte un numéro de
+version (`version: 2` depuis l'ajout des Monthly Logs) ; les sauvegardes de la
+version 1, sans Monthly Logs, restent lisibles et passent en version 2 à la
+sauvegarde suivante.
 
 ## Rapid Logging
 

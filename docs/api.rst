@@ -12,9 +12,23 @@ Journal
 Logs
 ----
 
-.. automodule:: bujo.logs.daily_log
+.. automodule:: bujo.logs.base_log
    :members:
    :special-members: __contains__, __iter__, __len__
+
+.. automodule:: bujo.logs.daily_log
+   :members:
+   :show-inheritance:
+
+.. automodule:: bujo.logs.monthly_log
+   :members:
+   :show-inheritance:
+
+Migration
+---------
+
+.. automodule:: bujo.logs.migration
+   :members:
 
 Affichage (Rapid Logging)
 -------------------------
