@@ -538,7 +538,16 @@ class TestMonthlyLog:
 
     @pytest.mark.parametrize(
         ("year", "month"),
-        [(2026, 0), (2026, 13), (0, 1), (10000, 1), ("2026", 1), (2026, 1.0)],
+        [
+            (2026, 0),
+            (2026, 13),
+            (0, 1),
+            (10000, 1),
+            ("2026", 1),
+            (2026, 1.0),
+            (2026, True),
+            (True, 1),
+        ],
     )
     def test_invalid_month(self, year: object, month: object) -> None:
         """An impossible month raises ``InvalidDateError``."""

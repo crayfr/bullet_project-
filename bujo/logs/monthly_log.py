@@ -20,6 +20,9 @@ class MonthlyLog(BaseLog):
         """
         super().__init__()
         try:
+            # bool hérite d'int : sans ce test, True serait accepté comme 1.
+            if isinstance(year, bool) or isinstance(month, bool):
+                raise TypeError("booleans are not valid year or month")
             self._first_day: date = date(year, month, 1)
         except (TypeError, ValueError, OverflowError) as error:
             raise InvalidDateError(
