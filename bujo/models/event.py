@@ -4,26 +4,8 @@ from collections.abc import Iterable
 from datetime import date, datetime, time
 from typing import Any
 
-from bujo.exceptions import InvalidDateError
 from bujo.models.entry import Entry, Signifier
-
-
-def _validate_event_date(event_date: date) -> date:
-    """Validate that an event date is a date instance (not datetime)."""
-    if not isinstance(event_date, date) or isinstance(event_date, datetime):
-        raise InvalidDateError(
-            "event_date must be a date instance (not datetime)."
-        )
-    return event_date
-
-
-def _validate_event_time(event_time: time | None) -> time | None:
-    """Validate that an optional event time is a time instance or None."""
-    if event_time is not None and not isinstance(event_time, time):
-        raise InvalidDateError(
-            "event_time must be a time instance or None."
-        )
-    return event_time
+from bujo.models.validators import validate_optional_time, validate_strict_date
 
 
 class Event(Entry):
@@ -42,8 +24,10 @@ class Event(Entry):
         created_at: datetime | None = None,
     ) -> None:
         """Initialize an event entry with its date and optional time."""
-        validated_event_date = _validate_event_date(event_date)
-        validated_event_time = _validate_event_time(event_time)
+        validated_event_date = validate_strict_date(event_date, "event_date")
+        validated_event_time = validate_optional_time(
+            event_time, "event_time"
+        )
         super().__init__(
             name=name,
             description=description,

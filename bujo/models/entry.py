@@ -5,13 +5,15 @@ from collections.abc import Iterable
 from datetime import date, datetime
 from enum import Enum
 from typing import Any
-from uuid import uuid4
 
-from bujo.exceptions import (
-    EmptyNameError,
-    InvalidDateError,
-    InvalidSignifierError,
-    ValidationError,
+from bujo.exceptions import InvalidSignifierError
+from bujo.models.validators import (
+    validate_created_at,
+    validate_identifier,
+    validate_non_empty_str,
+    validate_optional_non_empty_str,
+    validate_str,
+    validate_strict_date,
 )
 
 
@@ -22,63 +24,8 @@ class Signifier(Enum):
     IDEA = "!"
 
 
-def _validate_name(name: str) -> str:
-    """Validate that an entry name is a non-empty string."""
-    if not isinstance(name, str) or not name.strip():
-        raise EmptyNameError("Entry name must be a non-empty string.")
-    return name
-
-
-def _validate_description(description: str) -> str:
-    """Validate that an entry description is a string."""
-    if not isinstance(description, str):
-        raise ValidationError("Entry description must be a string.")
-    return description
-
-
-def _validate_category(category: str | None) -> str | None:
-    """Validate that an optional category is None or a non-empty string."""
-    if category is None:
-        return None
-    if not isinstance(category, str) or not category.strip():
-        raise EmptyNameError("Category must be None or a non-empty string.")
-    return category
-
-
-def _validate_entry_id(entry_id: str | None) -> str:
-    """Validate an optional entry ID or generate a new UUID4 string."""
-    if entry_id is None:
-        return str(uuid4())
-    if not isinstance(entry_id, str) or not entry_id.strip():
-        raise ValidationError("Entry ID must be a non-empty string.")
-    return entry_id
-
-
-def _validate_created_at(created_at: datetime | None) -> datetime:
-    """Validate a creation timestamp or default to the current time."""
-    if created_at is None:
-        return datetime.now()
-    if not isinstance(created_at, datetime):
-        raise InvalidDateError(
-            "created_at must be a datetime instance or None."
-        )
-    return created_at
-
-
-def _validate_log_date(log_date: date | None) -> date:
-    """Validate a log date (excluding datetime) or default to today."""
-    if log_date is None:
-        return date.today()
-    # datetime subclasses date in Python, so reject datetime explicitly.
-    if not isinstance(log_date, date) or isinstance(log_date, datetime):
-        raise InvalidDateError(
-            "log_date must be a date instance (not datetime) or None."
-        )
-    return log_date
-
-
-def _validate_signifier(signifier: Signifier) -> Signifier:
-    """Validate that a single value is a Signifier enum member."""
+def validate_signifier(signifier: Signifier) -> Signifier:
+    """Validate that a single value is a ``Signifier`` enum member."""
     if not isinstance(signifier, Signifier):
         raise InvalidSignifierError(
             f"Expected a Signifier instance, got "
@@ -87,10 +34,10 @@ def _validate_signifier(signifier: Signifier) -> Signifier:
     return signifier
 
 
-def _validate_signifiers(
+def validate_signifiers(
     signifiers: Iterable[Signifier] | None,
 ) -> set[Signifier]:
-    """Validate an optional iterable of Signifier enum members."""
+    """Validate an optional iterable of ``Signifier`` enum members."""
     if signifiers is None:
         return set()
     if isinstance(signifiers, (str, bytes)) or not isinstance(
@@ -99,7 +46,14 @@ def _validate_signifiers(
         raise InvalidSignifierError(
             "signifiers must be an iterable of Signifier instances."
         )
-    return {_validate_signifier(item) for item in signifiers}
+    return {validate_signifier(item) for item in signifiers}
+
+
+def _resolve_log_date(log_date: date | None) -> date:
+    """Return today when ``log_date`` is ``None``, else validate strictly."""
+    if log_date is None:
+        return date.today()
+    return validate_strict_date(log_date, "log_date")
 
 
 class Entry(ABC):
@@ -116,13 +70,17 @@ class Entry(ABC):
         created_at: datetime | None = None,
     ) -> None:
         """Initialize the common attributes of a Bullet Journal entry."""
-        self._id: str = _validate_entry_id(entry_id)
-        self._name: str = _validate_name(name)
-        self._description: str = _validate_description(description)
-        self._created_at: datetime = _validate_created_at(created_at)
-        self._log_date: date = _validate_log_date(log_date)
-        self._category: str | None = _validate_category(category)
-        self._signifiers: set[Signifier] = _validate_signifiers(signifiers)
+        self._id: str = validate_identifier(entry_id, "Entry ID")
+        self._name: str = validate_non_empty_str(name, "Entry name")
+        self._description: str = validate_str(
+            description, "Entry description"
+        )
+        self._created_at: datetime = validate_created_at(created_at)
+        self._log_date: date = _resolve_log_date(log_date)
+        self._category: str | None = validate_optional_non_empty_str(
+            category, "Category"
+        )
+        self._signifiers: set[Signifier] = validate_signifiers(signifiers)
 
     @property
     def id(self) -> str:
@@ -137,7 +95,7 @@ class Entry(ABC):
     @name.setter
     def name(self, value: str) -> None:
         """Update the entry name after validating it is non-empty."""
-        self._name = _validate_name(value)
+        self._name = validate_non_empty_str(value, "Entry name")
 
     @property
     def description(self) -> str:
@@ -147,7 +105,7 @@ class Entry(ABC):
     @description.setter
     def description(self, value: str) -> None:
         """Update the entry description after validating it is a string."""
-        self._description = _validate_description(value)
+        self._description = validate_str(value, "Entry description")
 
     @property
     def created_at(self) -> datetime:
@@ -167,7 +125,7 @@ class Entry(ABC):
     @category.setter
     def category(self, value: str | None) -> None:
         """Update the optional category after validating its value."""
-        self._category = _validate_category(value)
+        self._category = validate_optional_non_empty_str(value, "Category")
 
     @property
     def signifiers(self) -> frozenset[Signifier]:
@@ -193,7 +151,7 @@ class Entry(ABC):
         Raises:
             InvalidSignifierError: If ``signifier`` is not a ``Signifier``.
         """
-        self._signifiers.add(_validate_signifier(signifier))
+        self._signifiers.add(validate_signifier(signifier))
 
     def remove_signifier(self, signifier: Signifier) -> None:
         """Remove a signifier from the entry if present.
@@ -204,7 +162,7 @@ class Entry(ABC):
         Raises:
             InvalidSignifierError: If ``signifier`` is not a ``Signifier``.
         """
-        self._signifiers.discard(_validate_signifier(signifier))
+        self._signifiers.discard(validate_signifier(signifier))
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize common entry attributes into a JSON-ready dictionary.

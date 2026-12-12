@@ -1,13 +1,18 @@
 """Multi-criteria search engine for Bullet Journal entries."""
 
+import logging
 from collections.abc import Iterable
-from datetime import date, datetime
+from datetime import date
 
 from bujo.exceptions import InvalidDateError, ValidationError
-from bujo.models.entry import Entry, Signifier, _validate_signifiers
+from bujo.models.entry import Entry, Signifier, validate_signifiers
 from bujo.models.event import Event
 from bujo.models.note import Note
 from bujo.models.task import Task, TaskStatus
+from bujo.models.validators import validate_strict_date
+
+# Traces DEBUG uniquement : errors.log reste réservé à la façade BulletJournal.
+logger = logging.getLogger(__name__)
 
 _ENTRY_TYPE_MAP: dict[str, type[Entry]] = {
     "task": Task,
@@ -58,11 +63,7 @@ def _validate_date_bound(
     """Validate an optional date bound, rejecting datetime instances."""
     if value is None:
         return None
-    if not isinstance(value, date) or isinstance(value, datetime):
-        raise InvalidDateError(
-            f"{field_name} must be a date instance (not datetime) or None."
-        )
-    return value
+    return validate_strict_date(value, field_name)
 
 
 def _validate_keyword(keyword: str | None) -> str | None:
@@ -110,6 +111,8 @@ def _matches_entry(
         not isinstance(entry, Task) or entry.status is not status
     ):
         return False
+    # Choix recommandé : filtrage en ET logique sur signifiers et période
+    # uniforme sur entry.log_date pour tous les types d'entrées (logs).
     if required_signifiers and not required_signifiers.issubset(
         entry.signifiers
     ):
@@ -167,7 +170,7 @@ def search_entries(
     validated_entries = _validate_entries(entries)
     target_type = _resolve_entry_type(entry_type)
     validated_status = _validate_status(status)
-    required_signifiers = _validate_signifiers(signifiers)
+    required_signifiers = validate_signifiers(signifiers)
     validated_start = _validate_date_bound(start_date, "start_date")
     validated_end = _validate_date_bound(end_date, "end_date")
     if (
@@ -178,7 +181,7 @@ def search_entries(
         raise InvalidDateError("start_date must not be after end_date.")
     normalized_keyword = _validate_keyword(keyword)
 
-    return [
+    results = [
         entry
         for entry in validated_entries
         if _matches_entry(
@@ -191,3 +194,9 @@ def search_entries(
             normalized_keyword=normalized_keyword,
         )
     ]
+    logger.debug(
+        "Searched %d entries, returning %d match(es).",
+        len(validated_entries),
+        len(results),
+    )
+    return results

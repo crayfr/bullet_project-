@@ -76,17 +76,22 @@ classDiagram
         +entry_type: str
     }
 
-    class Collection {
-        +id: str
-        +name: str
-        +description: str
-        +created_at: datetime
+    class EntryContainer {
+        <<abstract>>
         +entries: list~Entry~
+        +entry_ids: list~str~
         +add_entry(entry: Entry) Entry
         +get_entry(entry_id: str) Entry
         +remove_entry(entry_id: str) Entry
         +find_by_name(name: str) list~Entry~
         +get_tasks(status: TaskStatus | None) list~Task~
+    }
+
+    class Collection {
+        +id: str
+        +name: str
+        +description: str
+        +created_at: datetime
         +to_dict() dict~str, Any~
     }
 
@@ -120,7 +125,8 @@ classDiagram
     Entry <|-- Task
     Entry <|-- Event
     Entry <|-- Note
-    Collection o-- Entry
+    EntryContainer <|-- Collection
+    EntryContainer o-- Entry
     Index *-- IndexItem
     IndexItem --> IndexKind
 ```
@@ -185,7 +191,7 @@ Format dictionnaire standard retourné par `entry.to_dict()` (100 % compatible `
 
 Pour un `Event`, les clés spécifiques sont `"event_date": "2026-12-04"` et `"event_time": "18:30:00"` (ou `null`). En cas de JSON corrompu ou invalide au chargement, lever `PersistenceError` (ou une sous-classe de `ValidationError`).
 
-Format retourné par `collection.to_dict()` (Niveau 3) :
+Format retourné par `collection.to_dict()` (Niveau 3 — contrat persistance v2 par identifiants pour éviter de dupliquer une entrée appartenant à la fois à un log et à une collection) :
 
 ```json
 {
@@ -193,7 +199,9 @@ Format retourné par `collection.to_dict()` (Niveau 3) :
   "name": "Liste de lecture",
   "description": "Ouvrages Python et architecture",
   "created_at": "2026-12-10T09:00:00",
-  "entries": []
+  "entry_ids": [
+    "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+  ]
 }
 ```
 
