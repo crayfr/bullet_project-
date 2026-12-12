@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import stat
+import sys
 from collections.abc import Callable, Iterator
 from datetime import date, datetime, time
 from pathlib import Path
@@ -23,6 +24,7 @@ from bujo.models import Event, Note, Signifier, Task, TaskStatus
 from bujo.persistence import (
     FORMAT_NAME,
     FORMAT_VERSION,
+    SUPPORTED_VERSIONS,
     JsonStorage,
     entry_from_dict,
     journal_from_dict,
@@ -37,10 +39,10 @@ Document = dict[str, Any]
 
 
 def _snapshot(journal: BulletJournal) -> list[list[dict[str, Any]]]:
-    """Return the serialized entries of every daily log, in order."""
+    """Return the serialized entries of every daily then monthly log."""
     return [
-        [entry.to_dict() for entry in daily_log.entries]
-        for daily_log in journal.daily_logs
+        [entry.to_dict() for entry in log.entries]
+        for log in [*journal.daily_logs, *journal.monthly_logs]
     ]
 
 
@@ -60,6 +62,11 @@ def journal() -> BulletJournal:
     journal.add_event("Anniversaire", date(2026, 12, 20), log_date=TUESDAY)
     note = journal.add_note("Idée", "Ajouter une CLI", TUESDAY)
     note.add_signifier(Signifier.IDEA)
+    # Monthly Logs : une tâche faite en décembre, une autre migrée en janvier.
+    rent = journal.add_monthly_task("Payer le loyer", 2026, 12)
+    journal.complete_task(rent.id)
+    journal.add_monthly_task("Réserver le train", 2026, 12, "Pour Noël")
+    journal.migrate_month(2026, 12)
     return journal
 
 
@@ -145,14 +152,20 @@ class TestRoundTrip:
         loaded = storage.load()
 
         pending = loaded.pending_tasks()
-        assert [task.name for task in pending] == ["Courses"]
-        loaded.complete_task(pending[0].id)
+        assert [task.name for task in pending] == [
+            "Courses",
+            "Réserver le train",
+        ]
+        for task in pending:
+            loaded.complete_task(task.id)
         assert loaded.pending_tasks() == []
 
     def test_empty_journal_round_trip(self, storage: JsonStorage) -> None:
         """An empty journal can be saved and reloaded."""
         storage.save(BulletJournal())
-        assert storage.load().daily_logs == []
+        loaded = storage.load()
+        assert loaded.daily_logs == []
+        assert loaded.monthly_logs == []
 
     def test_second_save_replaces_the_first(
         self, journal: BulletJournal, storage: JsonStorage
@@ -173,6 +186,10 @@ class TestRoundTrip:
         datetime.fromisoformat(document["saved_at"])
         dates = [log["date"] for log in document["daily_logs"]]
         assert dates == ["2026-12-07", "2026-12-08"]
+        months = [
+            (log["year"], log["month"]) for log in document["monthly_logs"]
+        ]
+        assert months == [(2026, 12), (2027, 1)]
 
 
 # ---------------------------------------------------------------------------
@@ -192,6 +209,10 @@ class TestFileHandling:
         assert "Réviser Python" in content
         assert json.loads(content)["format"] == FORMAT_NAME
 
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="Windows ne gère pas les permissions POSIX (0o600).",
+    )
     def test_file_is_private_to_its_owner(
         self, journal: BulletJournal, storage: JsonStorage
     ) -> None:
@@ -375,11 +396,14 @@ def _delete(path: list[Any]) -> Callable[[Document], None]:
 
 ENTRY = ["daily_logs", 0, "entries", 0]
 EVENT = ["daily_logs", 1, "entries", 1]
+MONTH = ["monthly_logs", 0]
+MONTH_ENTRY = [*MONTH, "entries", 0]
 
 INVALID_DOCUMENTS: dict[str, tuple[Callable[[Document], None], str]] = {
     # Enveloppe
     "unknown format": (_set(["format"], "other-app"), "document.format"),
-    "future version": (_set(["version"], 2), "unsupported version"),
+    "future version": (_set(["version"], 3), "unsupported version"),
+    "missing version": (_delete(["version"]), "missing field"),
     "version as text": (_set(["version"], "1"), "unsupported version"),
     "version as bool": (_set(["version"], True), "unsupported version"),
     "missing daily_logs": (_delete(["daily_logs"]), "missing field"),
@@ -429,10 +453,32 @@ INVALID_DOCUMENTS: dict[str, tuple[Callable[[Document], None], str]] = {
     "bad event_date": (_set([*EVENT, "event_date"], "x"), "event_date"),
     "bad event_time": (_set([*EVENT, "event_time"], "25:00"), "event_time"),
     "event_time number": (_set([*EVENT, "event_time"], 930), "string"),
+    # Monthly Logs
+    "missing monthly_logs": (_delete(["monthly_logs"]), "missing field"),
+    "monthly_logs not list": (_set(["monthly_logs"], {}), "expected a list"),
+    "month not object": (_set(MONTH, "2026-12"), "expected an object"),
+    "month missing year": (_delete([*MONTH, "year"]), "missing field"),
+    "month extra field": (_set([*MONTH, "days"], []), "unknown field"),
+    "year as text": (_set([*MONTH, "year"], "2026"), "expected an integer"),
+    "month as bool": (_set([*MONTH, "month"], True), "expected an integer"),
+    "month 13": (_set([*MONTH, "month"], 13), "Invalid month"),
+    "month 0": (_set([*MONTH, "month"], 0), "Invalid month"),
+    "month entries not list": (
+        _set([*MONTH, "entries"], None),
+        "expected a list",
+    ),
+    "bad monthly entry": (
+        _set([*MONTH_ENTRY, "status"], "paused"),
+        r"monthly_logs\[0\]\.entries\[0\]\.status",
+    ),
     # Cohérence
     "entry in wrong log": (
         _set([*ENTRY, "log_date"], "2026-12-08"),
         "does not match",
+    ),
+    "entry in wrong month": (
+        _set([*MONTH_ENTRY, "log_date"], "2027-01-01"),
+        "does not match the monthly log 2026-12",
     ),
 }
 
@@ -509,6 +555,139 @@ class TestStrictValidation:
             storage.load()
 
 
+# ---------------------------------------------------------------------------
+# Monthly Logs and format versions
+# ---------------------------------------------------------------------------
+
+
+class TestMonthlyLogs:
+    """Monthly logs survive a save and a reload."""
+
+    def test_monthly_tasks_are_not_lost(
+        self, journal: BulletJournal, storage: JsonStorage
+    ) -> None:
+        """Statuses and IDs of monthly tasks are restored."""
+        storage.save(journal)
+        december, january = storage.load().monthly_logs
+
+        assert december.label == "2026-12"
+        rent, train = december.entries
+        assert rent.status is TaskStatus.DONE
+        assert train.status is TaskStatus.MIGRATED
+        (copy_in_january,) = january.entries
+        assert copy_in_january.name == "Réserver le train"
+        assert copy_in_january.description == "Pour Noël"
+        assert copy_in_january.status is TaskStatus.TODO
+        assert copy_in_january.log_date == date(2027, 1, 1)
+        assert copy_in_january.id != train.id
+
+    def test_migration_keeps_working_after_reload(
+        self, journal: BulletJournal, storage: JsonStorage
+    ) -> None:
+        """A reloaded month can be migrated again."""
+        storage.save(journal)
+        loaded = storage.load()
+
+        (moved,) = loaded.migrate_month(2027, 1)
+        assert moved.log_date == date(2027, 2, 1)
+        assert [log.label for log in loaded.monthly_logs] == [
+            "2026-12",
+            "2027-01",
+            "2027-02",
+        ]
+
+    def test_empty_monthly_log_is_kept(self, storage: JsonStorage) -> None:
+        """A month opened without any entry is saved too."""
+        journal = BulletJournal()
+        journal.get_monthly_log(2027, 3)
+        storage.save(journal)
+        (march,) = storage.load().monthly_logs
+        assert (march.year, march.month, len(march)) == (2027, 3, 0)
+
+    def test_duplicate_monthly_log_is_refused(
+        self, document: Document
+    ) -> None:
+        """The same month cannot appear twice."""
+        document["monthly_logs"].append(
+            {"year": 2026, "month": 12, "entries": []}
+        )
+        with pytest.raises(
+            PersistenceError, match="duplicate monthly log 2026-12"
+        ):
+            journal_from_dict(document)
+
+    def test_duplicate_id_between_day_and_month_is_refused(
+        self, document: Document
+    ) -> None:
+        """An ID used in a daily log cannot be reused in a monthly log."""
+        clone = copy.deepcopy(_first_entry(document))
+        clone["log_date"] = "2026-12-01"
+        document["monthly_logs"][0]["entries"].append(clone)
+        with pytest.raises(PersistenceError, match="duplicate ID"):
+            journal_from_dict(document)
+
+    def test_invalid_month_does_not_reach_error_log(
+        self, document: Document, log_dir: Path
+    ) -> None:
+        """A bad month in a file is a file error, not a user error."""
+        document["monthly_logs"][0]["month"] = 13
+        with pytest.raises(PersistenceError) as info:
+            journal_from_dict(document)
+        assert isinstance(info.value.__cause__, BujoError)
+        errors = (log_dir / ERROR_LOG_FILENAME).read_text(encoding="utf-8")
+        assert "monthly log" not in errors
+
+
+class TestFormatVersions:
+    """Old saves stay readable after the format evolves."""
+
+    @staticmethod
+    def _as_version_1(document: Document) -> Document:
+        """Turn a current document into a version 1 document."""
+        del document["monthly_logs"]
+        document["version"] = 1
+        return document
+
+    def test_current_version_is_supported(self) -> None:
+        """The written version is one of the readable versions."""
+        assert FORMAT_VERSION == 2
+        assert FORMAT_VERSION in SUPPORTED_VERSIONS
+
+    def test_version_1_file_still_loads(
+        self, journal: BulletJournal, document: Document, storage: JsonStorage
+    ) -> None:
+        """A save made before monthly logs gives back its daily logs."""
+        _write(storage, json.dumps(self._as_version_1(document)))
+        loaded = storage.load()
+
+        assert loaded.monthly_logs == []
+        assert [
+            [entry.to_dict() for entry in log.entries]
+            for log in loaded.daily_logs
+        ] == [
+            [entry.to_dict() for entry in log.entries]
+            for log in journal.daily_logs
+        ]
+
+    def test_version_1_is_upgraded_on_next_save(
+        self, document: Document, storage: JsonStorage
+    ) -> None:
+        """Saving a journal loaded from version 1 writes the new version."""
+        _write(storage, json.dumps(self._as_version_1(document)))
+        storage.save(storage.load())
+        saved = json.loads(storage.path.read_text(encoding="utf-8"))
+        assert saved["version"] == FORMAT_VERSION
+        assert saved["monthly_logs"] == []
+
+    def test_version_1_cannot_contain_monthly_logs(
+        self, document: Document
+    ) -> None:
+        """Monthly logs did not exist in version 1."""
+        document["version"] = 1
+        with pytest.raises(PersistenceError, match="unknown field"):
+            journal_from_dict(document)
+
+
 class TestEntryFromDict:
     """Direct use of ``entry_from_dict`` on single entries."""
 
@@ -553,7 +732,7 @@ class TestLogging:
         errors = (log_dir / ERROR_LOG_FILENAME).read_text(encoding="utf-8")
         assert "Saved journal to" in debug
         assert "Loaded journal from" in debug
-        assert "(2 daily logs)" in debug
+        assert "(2 daily logs, 2 monthly logs)" in debug
         assert "journal.json" not in errors
 
     def test_load_failure_is_traced_in_error_log(
