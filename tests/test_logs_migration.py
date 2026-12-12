@@ -25,7 +25,15 @@ from bujo.logging_config import (
 )
 from bujo.logs import DailyLog, MonthlyLog
 from bujo.logs.migration import migrate_task
-from bujo.models import Event, Note, Signifier, Task, TaskStatus
+from bujo.models import (
+    Collection,
+    Event,
+    IndexKind,
+    Note,
+    Signifier,
+    Task,
+    TaskStatus,
+)
 
 
 @pytest.fixture
@@ -893,3 +901,193 @@ class TestSignifiersInJournal:
             getattr(journal, action)("missing", Signifier.PRIORITY)
         errors = [r for r in caplog.records if r.levelno == logging.ERROR]
         assert len(errors) == 2
+
+
+class TestIndexInJournal:
+    """Tests for the index kept up to date by the journal."""
+
+    def test_new_logs_are_indexed(self, journal: BulletJournal) -> None:
+        """Daily and monthly logs appear once each in the index."""
+        journal.add_task("A", log_date=DAY)
+        journal.add_task("B", log_date=DAY)
+        journal.add_monthly_task("C", 2026, 12)
+        keys = [(item.kind, item.key) for item in journal.index.items()]
+        assert keys == [
+            (IndexKind.MONTHLY, "2026-12"),
+            (IndexKind.DAILY, "2026-12-07"),
+        ]
+
+    def test_migration_targets_are_indexed(
+        self, journal: BulletJournal
+    ) -> None:
+        """A log created by a migration is indexed, not a refused one."""
+        task = journal.add_task("A", log_date=DAY)
+        journal.migrate_task(task.id, OTHER_DAY)
+        with pytest.raises(InvalidStateTransitionError):
+            journal.migrate_task_to_month(task.id, 2027, 1)
+        days = [item.key for item in journal.index.items(IndexKind.DAILY)]
+        assert days == ["2026-12-07", "2026-12-08"]
+        assert journal.index.items(IndexKind.MONTHLY) == []
+
+    def test_migration_to_existing_month(
+        self, journal: BulletJournal
+    ) -> None:
+        """Migrating to an existing monthly log keeps it indexed once."""
+        journal.add_monthly_task("Already there", 2027, 1)
+        task = journal.add_task("A", log_date=DAY)
+        journal.migrate_task_to_month(task.id, 2027, 1)
+        assert len(journal.get_monthly_log(2027, 1)) == 2
+        assert len(journal.index.items(IndexKind.MONTHLY)) == 1
+
+    def test_month_view_does_not_index(self, journal: BulletJournal) -> None:
+        """Viewing a calendar creates no log."""
+        journal.get_month_calendar(2026, 12)
+        assert len(journal.index) == 0
+
+
+class TestCollectionsInJournal:
+    """Tests for collections through the journal."""
+
+    def test_create_get_and_list(self, journal: BulletJournal) -> None:
+        """Collections are created, found by ID, sorted and indexed."""
+        reading = journal.create_collection("reading", "Books")
+        project = journal.create_collection("Project")
+        assert journal.get_collection(reading.id) is reading
+        assert reading.description == "Books"
+        assert journal.collections == [project, reading]
+        titles = [
+            item.title
+            for item in journal.index.items(IndexKind.COLLECTION)
+        ]
+        assert titles == ["Project", "reading"]
+
+    def test_empty_name_and_unknown_id(
+        self, journal: BulletJournal, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Bad names and unknown IDs are refused and logged."""
+        with pytest.raises(EmptyNameError):
+            journal.create_collection("  ")
+        for bad_id in ("missing", None):
+            with pytest.raises(EntryNotFoundError):
+                journal.get_collection(bad_id)  # type: ignore[arg-type]
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert len(errors) == 3
+        assert journal.collections == []
+
+    def test_add_and_remove_entries(self, journal: BulletJournal) -> None:
+        """Entries keep living in their log when put in a collection."""
+        books = journal.create_collection("Books")
+        task = journal.add_task("Read Dune", log_date=DAY)
+        note = journal.add_note("Quote", log_date=DAY)
+        assert journal.add_to_collection(books.id, task.id) is task
+        journal.add_to_collection(books.id, note.id)
+        assert books.entries == [task, note]
+        journal.complete_task(task.id)
+        assert books.get_tasks(TaskStatus.DONE) == [task]
+        assert journal.remove_from_collection(books.id, note.id) is note
+        assert books.entries == [task]
+        assert journal.get_entry(note.id) is note
+
+    def test_collection_errors(
+        self, journal: BulletJournal, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Unknown entries and duplicates are refused and logged."""
+        books = journal.create_collection("Books")
+        task = journal.add_task("A", log_date=DAY)
+        journal.add_to_collection(books.id, task.id)
+        with pytest.raises(ValidationError):
+            journal.add_to_collection(books.id, task.id)
+        with pytest.raises(EntryNotFoundError):
+            journal.add_to_collection(books.id, "missing")
+        with pytest.raises(EntryNotFoundError):
+            journal.add_to_collection("missing", task.id)
+        other = journal.add_note("Not in it", log_date=DAY)
+        with pytest.raises(EntryNotFoundError):
+            journal.remove_from_collection(books.id, other.id)
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert len(errors) == 4
+        assert books.entries == [task]
+
+    def test_delete_entry_cleans_collections(
+        self, journal: BulletJournal
+    ) -> None:
+        """A deleted entry disappears from every collection."""
+        first = journal.create_collection("First")
+        second = journal.create_collection("Second")
+        task = journal.add_task("A", log_date=DAY)
+        kept = journal.add_task("B", log_date=DAY)
+        for collection in (first, second):
+            journal.add_to_collection(collection.id, task.id)
+        journal.add_to_collection(first.id, kept.id)
+        journal.delete_entry(task.id)
+        assert first.entries == [kept]
+        assert second.entries == []
+        journal.delete_entry(kept.id)
+        assert first.entries == []
+
+    def test_delete_collection(self, journal: BulletJournal) -> None:
+        """Deleting a collection keeps its entries and updates the index."""
+        books = journal.create_collection("Books")
+        task = journal.add_task("A", log_date=DAY)
+        journal.add_to_collection(books.id, task.id)
+        assert journal.delete_collection(books.id) is books
+        assert journal.collections == []
+        assert journal.index.items(IndexKind.COLLECTION) == []
+        assert journal.get_entry(task.id) is task
+        with pytest.raises(EntryNotFoundError):
+            journal.delete_collection(books.id)
+
+    def test_migrated_copy_follows_collections(
+        self, journal: BulletJournal
+    ) -> None:
+        """The copy of a migrated task joins the same collections."""
+        project = journal.create_collection("Project")
+        other = journal.create_collection("Other")
+        task = journal.add_task("Write report", log_date=DAY)
+        journal.add_to_collection(project.id, task.id)
+        new_task = journal.migrate_task(task.id, OTHER_DAY)
+        assert project.entries == [task, new_task]
+        assert other.entries == []
+
+    def test_renamed_collection_in_index(
+        self, journal: BulletJournal
+    ) -> None:
+        """The index shows the current name of a collection."""
+        books = journal.create_collection("Books")
+        books.name = "Books 2027"
+        item = journal.index.get(IndexKind.COLLECTION, books.id)
+        assert item.title == "Books 2027"
+
+    def test_add_existing_collection(self, journal: BulletJournal) -> None:
+        """A collection built outside the journal can be added."""
+        task = journal.add_task("A", log_date=DAY)
+        loaded = Collection("Loaded", collection_id="c-1")
+        loaded.add_entry(journal.get_entry(task.id))
+        assert journal.add_collection(loaded) is loaded
+        assert journal.get_collection("c-1").entries == [task]
+
+    def test_add_collection_errors(self, journal: BulletJournal) -> None:
+        """Wrong objects, used IDs and foreign entries are refused."""
+        journal.add_task("A", log_date=DAY)
+        with pytest.raises(ValidationError):
+            journal.add_collection("Books")  # type: ignore[arg-type]
+        journal.add_collection(Collection("Books", collection_id="c-1"))
+        with pytest.raises(ValidationError):
+            journal.add_collection(Collection("Copy", collection_id="c-1"))
+        unknown = Collection("Unknown")
+        unknown.add_entry(Task("Not in journal", log_date=DAY))
+        with pytest.raises(EntryNotFoundError):
+            journal.add_collection(unknown)
+        assert [c.id for c in journal.collections] == ["c-1"]
+
+    def test_add_collection_with_copied_entry(
+        self, journal: BulletJournal
+    ) -> None:
+        """An entry with the same ID but another object is refused."""
+        task = journal.add_task("A", log_date=DAY)
+        copy = Task("A", log_date=DAY, entry_id=task.id)
+        collection = Collection("Copies")
+        collection.add_entry(copy)
+        with pytest.raises(ValidationError):
+            journal.add_collection(collection)
+        assert journal.collections == []
