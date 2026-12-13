@@ -6,7 +6,7 @@ from pathlib import Path
 
 from bujo.exceptions import PersistenceError, ValidationError
 from bujo.journal import BulletJournal
-from bujo.logs import BaseLog
+from bujo.logs import BaseLog, FutureLog
 from bujo.models import Entry, Event, Signifier, Task, TaskStatus
 
 logger = logging.getLogger(__name__)
@@ -60,7 +60,10 @@ def entry_to_markdown(entry: Entry) -> str:
 
 
 def log_to_markdown(log: BaseLog, level: int = 1) -> str:
-    """Return a daily or monthly log as a Markdown section.
+    """Return a log as a Markdown section.
+
+    The entries of a future log are grouped under one sub-heading per
+    month, so its ``level`` can only go up to 5.
 
     Args:
         log: The log to export.
@@ -70,13 +73,26 @@ def log_to_markdown(log: BaseLog, level: int = 1) -> str:
         A heading with the log title, then one list item per entry.
 
     Raises:
-        ValueError: If ``level`` is not between 1 and 6.
+        ValueError: If ``level`` is not between 1 and 6, or 5 for a
+            future log.
     """
-    if not 1 <= level <= 6:
-        raise ValueError(f"Heading level must be between 1 and 6: {level}.")
+    max_level = 5 if isinstance(log, FutureLog) else 6
+    if not 1 <= level <= max_level:
+        raise ValueError(
+            f"Heading level must be between 1 and {max_level}: {level}."
+        )
+    heading = f"{'#' * level} {escape_markdown(log.title)}\n\n"
+    if isinstance(log, FutureLog) and len(log):
+        months = [
+            f"{'#' * (level + 1)} {year:04d}-{month:02d}\n\n"
+            + "\n".join(entry_to_markdown(entry) for entry in entries)
+            + "\n"
+            for (year, month), entries in log.by_month().items()
+        ]
+        return heading + "\n".join(months)
     lines = [entry_to_markdown(entry) for entry in log]
     body = "\n".join(lines) if lines else EMPTY_LOG_MARKDOWN
-    return f"{'#' * level} {escape_markdown(log.title)}\n\n{body}\n"
+    return f"{heading}{body}\n"
 
 
 def month_to_markdown(journal: BulletJournal, year: int, month: int) -> str:
