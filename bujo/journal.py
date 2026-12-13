@@ -375,7 +375,10 @@ class BulletJournal:
         """
         source = self._find_log(entry_id)
         # Future log enregistré seulement si la planification réussit.
-        future_log = self._future_log or FutureLog()
+        # "is None" et pas "or" : un log vide est faux (__len__ == 0).
+        future_log = (
+            self._future_log if self._future_log is not None else FutureLog()
+        )
         try:
             new_task = schedule_task(
                 source, future_log, entry_id, year, month

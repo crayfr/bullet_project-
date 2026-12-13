@@ -1240,6 +1240,17 @@ class TestFutureLogInJournal:
         )
         assert expected in caplog.messages
 
+    def test_schedule_task_with_empty_future_log(
+        self, journal: BulletJournal
+    ) -> None:
+        """An existing but empty future log receives the new task."""
+        future_log = journal.get_future_log()
+        task = journal.add_task("Taxes", log_date=DAY)
+        copy = journal.schedule_task(task.id, 2027, 3)
+        assert journal.get_future_log() is future_log
+        assert future_log.entries == [copy]
+        assert journal.get_entry(copy.id) is copy
+
     def test_schedule_task_refused(
         self, journal: BulletJournal, caplog: pytest.LogCaptureFixture
     ) -> None:
