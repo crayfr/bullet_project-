@@ -23,8 +23,8 @@ from bujo.logging_config import (
     reset_logging,
     setup_logging,
 )
-from bujo.logs import DailyLog, MonthlyLog
-from bujo.logs.migration import migrate_task
+from bujo.logs import DailyLog, FutureLog, MonthlyLog
+from bujo.logs.migration import migrate_task, schedule_task
 from bujo.models import (
     Collection,
     Event,
@@ -1091,3 +1091,229 @@ class TestCollectionsInJournal:
         with pytest.raises(ValidationError):
             journal.add_collection(collection)
         assert journal.collections == []
+
+
+class TestFutureLog:
+    """Tests for the ``FutureLog`` class."""
+
+    def test_empty_future_log(self) -> None:
+        """A new future log has a fixed title and no month."""
+        future_log = FutureLog()
+        assert future_log.kind == "future"
+        assert future_log.label == "future"
+        assert future_log.title == "Future Log"
+        assert future_log.start_date == date.min
+        assert future_log.months() == []
+        assert future_log.by_month() == {}
+        assert repr(future_log) == "FutureLog(months=0, entries=0)"
+
+    def test_only_first_days_of_month(self) -> None:
+        """Entries are filed under the first day of their month."""
+        future_log = FutureLog()
+        assert future_log.covers(date(2027, 3, 1))
+        assert not future_log.covers(date(2027, 3, 2))
+        with pytest.raises(InvalidDateError):
+            future_log.add_entry(Task("A", log_date=date(2027, 3, 2)))
+
+    def test_grouped_by_month(self) -> None:
+        """Months are sorted, entries keep their insertion order."""
+        future_log = FutureLog()
+        july = future_log.add_entry(Task("July", log_date=date(2027, 7, 1)))
+        march = future_log.add_entry(Task("March", log_date=date(2027, 3, 1)))
+        other = future_log.add_entry(Note("Also", log_date=date(2027, 3, 1)))
+        assert future_log.months() == [(2027, 3), (2027, 7)]
+        assert future_log.entries_for(2027, 3) == [march, other]
+        assert future_log.entries_for(2027, 5) == []
+        assert future_log.by_month() == {
+            (2027, 3): [march, other],
+            (2027, 7): [july],
+        }
+        assert repr(future_log) == "FutureLog(months=2, entries=3)"
+
+    def test_entries_for_invalid_month(self) -> None:
+        """An invalid month is refused."""
+        with pytest.raises(InvalidDateError):
+            FutureLog().entries_for(2027, 13)
+
+
+class TestScheduleTaskFunction:
+    """Tests for the ``schedule_task`` function."""
+
+    def test_schedule(self, daily_log: DailyLog) -> None:
+        """The original is scheduled and a copy is planned for the month."""
+        task = daily_log.add_entry(
+            Task(
+                "Taxes",
+                "Online",
+                log_date=DAY,
+                signifiers=[Signifier.PRIORITY],
+            )
+        )
+        future_log = FutureLog()
+        copy = schedule_task(daily_log, future_log, task.id, 2027, 3)
+        assert task.status is TaskStatus.SCHEDULED
+        assert task.symbol == "<"
+        assert copy.id != task.id
+        assert copy.status is TaskStatus.TODO
+        assert copy.log_date == date(2027, 3, 1)
+        assert copy.description == "Online"
+        assert copy.signifiers == task.signifiers
+        assert future_log.entries == [copy]
+
+    @pytest.mark.parametrize(
+        ("year", "month"), [(2026, 12), (2026, 11), (2027, 13), (True, 1)]
+    )
+    def test_refused_months(
+        self, daily_log: DailyLog, year: int, month: int
+    ) -> None:
+        """The month must be valid and after the month of the task."""
+        task = daily_log.add_entry(Task("A", log_date=DAY))
+        future_log = FutureLog()
+        with pytest.raises(InvalidDateError):
+            schedule_task(daily_log, future_log, task.id, year, month)
+        assert task.status is TaskStatus.TODO
+        assert len(future_log) == 0
+
+    def test_refused_entries(self, daily_log: DailyLog) -> None:
+        """Notes, events and finished tasks cannot be scheduled."""
+        note = daily_log.add_entry(Note("N", log_date=DAY))
+        event = daily_log.add_entry(Event("E", DAY, log_date=DAY))
+        done = daily_log.add_entry(Task("D", log_date=DAY))
+        done.complete()
+        future_log = FutureLog()
+        for entry in (note, event, done):
+            with pytest.raises(InvalidStateTransitionError):
+                schedule_task(daily_log, future_log, entry.id, 2027, 1)
+        assert len(future_log) == 0
+
+    def test_unknown_id(self, daily_log: DailyLog) -> None:
+        """An unknown ID raises ``EntryNotFoundError``."""
+        with pytest.raises(EntryNotFoundError):
+            schedule_task(daily_log, FutureLog(), "missing", 2027, 1)
+
+
+class TestFutureLogInJournal:
+    """Tests for the future log operations of ``BulletJournal``."""
+
+    def test_get_future_log(self, journal: BulletJournal) -> None:
+        """The future log is created once and added to the index."""
+        assert journal.index.items(IndexKind.FUTURE) == []
+        future_log = journal.get_future_log()
+        assert journal.get_future_log() is future_log
+        [item] = journal.index.items(IndexKind.FUTURE)
+        assert item.title == "Future Log"
+
+    def test_add_future_task(self, journal: BulletJournal) -> None:
+        """A task can be written directly for a later month."""
+        task = journal.add_future_task("Holidays", 2027, 7, "Book")
+        assert task.log_date == date(2027, 7, 1)
+        assert journal.get_future_log().entries_for(2027, 7) == [task]
+        assert journal.get_entry(task.id) is task
+
+    def test_add_future_task_errors(
+        self, journal: BulletJournal, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Invalid months and names are refused and logged."""
+        with pytest.raises(InvalidDateError):
+            journal.add_future_task("A", 2027, 0)
+        with pytest.raises(EmptyNameError):
+            journal.add_future_task("  ", 2027, 1)
+        assert len(journal.get_future_log()) == 0
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert len(errors) == 2
+
+    def test_schedule_task(
+        self, journal: BulletJournal, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Scheduling creates the future log and logs the action."""
+        caplog.set_level(logging.INFO, logger=LOGGER_NAME)
+        task = journal.add_task("Taxes", log_date=DAY)
+        copy = journal.schedule_task(task.id, 2027, 3)
+        assert task.status is TaskStatus.SCHEDULED
+        assert journal.get_future_log().entries == [copy]
+        assert IndexKind.FUTURE in {
+            item.kind for item in journal.index.items()
+        }
+        expected = (
+            f"Scheduled task 'Taxes' ({task.id}) from 2026-12-07 to "
+            f"2027-03 ({copy.id})."
+        )
+        assert expected in caplog.messages
+
+    def test_schedule_task_refused(
+        self, journal: BulletJournal, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A refused scheduling changes nothing and is logged."""
+        task = journal.add_task("Taxes", log_date=DAY)
+        note = journal.add_note("Idea", log_date=DAY)
+        with pytest.raises(InvalidDateError):
+            journal.schedule_task(task.id, 2026, 12)
+        with pytest.raises(InvalidStateTransitionError):
+            journal.schedule_task(note.id, 2027, 1)
+        with pytest.raises(EntryNotFoundError):
+            journal.schedule_task("missing", 2027, 1)
+        assert task.status is TaskStatus.TODO
+        assert journal.index.items(IndexKind.FUTURE) == []
+        assert any(
+            "Cannot schedule entry" in message for message in caplog.messages
+        )
+
+    def test_reschedule_from_future_log(self, journal: BulletJournal) -> None:
+        """A planned task can be pushed back to a later month."""
+        planned = journal.add_future_task("Trip", 2027, 3)
+        later = journal.schedule_task(planned.id, 2027, 5)
+        assert planned.status is TaskStatus.SCHEDULED
+        assert journal.get_future_log().months() == [(2027, 3), (2027, 5)]
+        with pytest.raises(InvalidDateError):
+            journal.schedule_task(later.id, 2027, 5)
+
+    def test_scheduled_copy_follows_collections(
+        self, journal: BulletJournal
+    ) -> None:
+        """The planned copy joins the collections of the original."""
+        project = journal.create_collection("Project")
+        task = journal.add_task("Report", log_date=DAY)
+        journal.add_to_collection(project.id, task.id)
+        copy = journal.schedule_task(task.id, 2027, 1)
+        assert project.entries == [task, copy]
+
+    def test_future_tasks_are_pending(self, journal: BulletJournal) -> None:
+        """Planned tasks come after the daily and monthly ones."""
+        planned = journal.add_future_task("Later", 2027, 2)
+        monthly = journal.add_monthly_task("Month", 2026, 12)
+        daily = journal.add_task("Day", log_date=DAY)
+        assert journal.pending_tasks() == [daily, monthly, planned]
+
+    def test_complete_and_delete_planned_task(
+        self, journal: BulletJournal
+    ) -> None:
+        """Tasks of the future log are found by ID like the others."""
+        done = journal.add_future_task("Done", 2027, 2)
+        gone = journal.add_future_task("Gone", 2027, 2)
+        journal.complete_task(done.id)
+        journal.delete_entry(gone.id)
+        assert journal.get_future_log().entries == [done]
+        assert done.status is TaskStatus.DONE
+
+    def test_migrate_future_month(self, journal: BulletJournal) -> None:
+        """Pending tasks of the month move to its monthly log."""
+        march = journal.add_future_task("March", 2027, 3)
+        done = journal.add_future_task("Done", 2027, 3)
+        journal.complete_task(done.id)
+        july = journal.add_future_task("July", 2027, 7)
+        [moved] = journal.migrate_future_month(2027, 3)
+        assert march.status is TaskStatus.MIGRATED
+        assert july.status is TaskStatus.TODO
+        assert moved.log_date == date(2027, 3, 1)
+        assert journal.get_monthly_log(2027, 3).entries == [moved]
+
+    def test_migrate_future_month_without_tasks(
+        self, journal: BulletJournal
+    ) -> None:
+        """Nothing planned: no task and no monthly log is created."""
+        assert journal.migrate_future_month(2027, 3) == []
+        journal.add_future_task("July", 2027, 7)
+        assert journal.migrate_future_month(2027, 3) == []
+        assert journal.monthly_logs == []
+        with pytest.raises(InvalidDateError):
+            journal.migrate_future_month(2027, 13)
