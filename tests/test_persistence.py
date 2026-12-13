@@ -67,6 +67,12 @@ def journal() -> BulletJournal:
     journal.complete_task(rent.id)
     journal.add_monthly_task("Réserver le train", 2026, 12, "Pour Noël")
     journal.migrate_month(2026, 12)
+    # Collections : une avec des entrées d'un jour et d'un mois, une vide.
+    python = journal.create_collection("Projet Python", "À rendre le 15")
+    journal.add_to_collection(python.id, note.id)
+    journal.add_to_collection(python.id, revise.id)
+    journal.add_to_collection(python.id, rent.id)
+    journal.create_collection("Lecture")
     return journal
 
 
@@ -166,6 +172,7 @@ class TestRoundTrip:
         loaded = storage.load()
         assert loaded.daily_logs == []
         assert loaded.monthly_logs == []
+        assert loaded.collections == []
 
     def test_second_save_replaces_the_first(
         self, journal: BulletJournal, storage: JsonStorage
@@ -398,14 +405,16 @@ ENTRY = ["daily_logs", 0, "entries", 0]
 EVENT = ["daily_logs", 1, "entries", 1]
 MONTH = ["monthly_logs", 0]
 MONTH_ENTRY = [*MONTH, "entries", 0]
+COLLECTION = ["collections", 1]  # "Projet Python", après "Lecture"
 
 INVALID_DOCUMENTS: dict[str, tuple[Callable[[Document], None], str]] = {
     # Enveloppe
     "unknown format": (_set(["format"], "other-app"), "document.format"),
-    "future version": (_set(["version"], 3), "unsupported version"),
+    "future version": (_set(["version"], 4), "unsupported version"),
     "missing version": (_delete(["version"]), "missing field"),
     "version as text": (_set(["version"], "1"), "unsupported version"),
     "version as bool": (_set(["version"], True), "unsupported version"),
+    "version as list": (_set(["version"], [3]), "unsupported version"),
     "missing daily_logs": (_delete(["daily_logs"]), "missing field"),
     "extra top field": (_set(["admin"], True), "unknown field"),
     "bad saved_at": (_set(["saved_at"], "hier"), "saved_at"),
@@ -470,6 +479,46 @@ INVALID_DOCUMENTS: dict[str, tuple[Callable[[Document], None], str]] = {
     "bad monthly entry": (
         _set([*MONTH_ENTRY, "status"], "paused"),
         r"monthly_logs\[0\]\.entries\[0\]\.status",
+    ),
+    # Collections
+    "missing collections": (_delete(["collections"]), "missing field"),
+    "collections not list": (_set(["collections"], {}), "expected a list"),
+    "collection not object": (_set(COLLECTION, "x"), "expected an object"),
+    "collection missing name": (
+        _delete([*COLLECTION, "name"]),
+        "missing field",
+    ),
+    "collection extra field": (
+        _set([*COLLECTION, "entries"], []),
+        "unknown field",
+    ),
+    "collection name not text": (
+        _set([*COLLECTION, "name"], 3),
+        r"collections\[1\]\.name",
+    ),
+    "collection empty name": (
+        _set([*COLLECTION, "name"], " "),
+        r"collections\[1\]: ",
+    ),
+    "collection id null": (
+        _set([*COLLECTION, "id"], None),
+        "expected a string",
+    ),
+    "collection bad created_at": (
+        _set([*COLLECTION, "created_at"], "hier"),
+        "ISO datetime",
+    ),
+    "entry_ids not list": (
+        _set([*COLLECTION, "entry_ids"], "x"),
+        "expected a list",
+    ),
+    "entry_id not text": (
+        _set([*COLLECTION, "entry_ids", 0], ["x"]),
+        "expected a string",
+    ),
+    "unknown entry_id": (
+        _set([*COLLECTION, "entry_ids", 0], "inconnu"),
+        r"collections\[1\]\.entry_ids\[0\]: unknown entry",
     ),
     # Cohérence
     "entry in wrong log": (
@@ -638,19 +687,106 @@ class TestMonthlyLogs:
         assert "monthly log" not in errors
 
 
+class TestCollections:
+    """Collections survive a save and a reload."""
+
+    def test_collections_are_not_lost(
+        self, journal: BulletJournal, storage: JsonStorage
+    ) -> None:
+        """Metadata and the order of the entries are restored."""
+        storage.save(journal)
+        loaded = storage.load()
+
+        assert [c.to_dict() for c in loaded.collections] == [
+            c.to_dict() for c in journal.collections
+        ]
+        reading, python = loaded.collections
+        assert (reading.name, len(reading)) == ("Lecture", 0)
+        assert [entry.name for entry in python] == [
+            "Idée",
+            "Réviser Python",
+            "Payer le loyer",
+        ]
+
+    def test_entries_are_shared_with_the_logs(
+        self, journal: BulletJournal, storage: JsonStorage
+    ) -> None:
+        """A collection holds the very same objects as the logs."""
+        storage.save(journal)
+        loaded = storage.load()
+
+        python = loaded.collections[1]
+        for entry in python:
+            assert loaded.get_entry(entry.id) is entry
+
+    def test_entries_are_written_once(self, document: Document) -> None:
+        """Collections only store IDs, entries stay in the logs."""
+        python = document["collections"][1]
+        assert "entries" not in python
+        assert len(python["entry_ids"]) == 3
+        assert all(isinstance(item, str) for item in python["entry_ids"])
+
+    def test_index_is_rebuilt(
+        self, journal: BulletJournal, storage: JsonStorage
+    ) -> None:
+        """The index of the reloaded journal lists the same pages."""
+        storage.save(journal)
+        assert storage.load().index.to_dict() == journal.index.to_dict()
+
+    def test_duplicate_collection_is_refused(self, document: Document) -> None:
+        """Two collections cannot share an ID."""
+        document["collections"].append(
+            copy.deepcopy(document["collections"][0])
+        )
+        with pytest.raises(PersistenceError, match="duplicate collection"):
+            journal_from_dict(document)
+
+    def test_duplicate_entry_is_refused(self, document: Document) -> None:
+        """A collection cannot reference the same entry twice."""
+        entry_ids = document["collections"][1]["entry_ids"]
+        entry_ids.append(entry_ids[0])
+        with pytest.raises(PersistenceError, match="duplicate entry"):
+            journal_from_dict(document)
+
+    def test_unloadable_journal_is_not_saved(
+        self, journal: BulletJournal, storage: JsonStorage, log_dir: Path
+    ) -> None:
+        """A dangling reference is refused and the last save is kept."""
+        storage.save(journal)
+        before = storage.path.read_bytes()
+        # Retrait direct dans le log : la collection n'est pas prévenue,
+        # contrairement à journal.delete_entry().
+        monday = journal.get_daily_log(MONDAY)
+        monday.remove_entry(monday.entries[0].id)
+
+        with pytest.raises(PersistenceError, match="Projet Python"):
+            storage.save(journal)
+        assert storage.path.read_bytes() == before
+        errors = (log_dir / ERROR_LOG_FILENAME).read_text(encoding="utf-8")
+        assert "Cannot save journal to" in errors
+
+
 class TestFormatVersions:
     """Old saves stay readable after the format evolves."""
 
     @staticmethod
     def _as_version_1(document: Document) -> Document:
         """Turn a current document into a version 1 document."""
+        del document["collections"]
         del document["monthly_logs"]
         document["version"] = 1
         return document
 
+    @staticmethod
+    def _as_version_2(document: Document) -> Document:
+        """Turn a current document into a version 2 document."""
+        del document["collections"]
+        document["version"] = 2
+        return document
+
     def test_current_version_is_supported(self) -> None:
         """The written version is one of the readable versions."""
-        assert FORMAT_VERSION == 2
+        assert FORMAT_VERSION == 3
         assert FORMAT_VERSION in SUPPORTED_VERSIONS
 
     def test_version_1_file_still_loads(
@@ -678,6 +814,24 @@ class TestFormatVersions:
         saved = json.loads(storage.path.read_text(encoding="utf-8"))
         assert saved["version"] == FORMAT_VERSION
         assert saved["monthly_logs"] == []
+        assert saved["collections"] == []
+
+    def test_version_2_file_still_loads(
+        self, journal: BulletJournal, document: Document, storage: JsonStorage
+    ) -> None:
+        """A save made before collections gives back every log."""
+        _write(storage, json.dumps(self._as_version_2(document)))
+        loaded = storage.load()
+        assert _snapshot(loaded) == _snapshot(journal)
+        assert loaded.collections == []
+
+    def test_version_2_cannot_contain_collections(
+        self, document: Document
+    ) -> None:
+        """Collections did not exist in version 2."""
+        document["version"] = 2
+        with pytest.raises(PersistenceError, match="unknown field"):
+            journal_from_dict(document)
 
     def test_version_1_cannot_contain_monthly_logs(
         self, document: Document
@@ -732,7 +886,7 @@ class TestLogging:
         errors = (log_dir / ERROR_LOG_FILENAME).read_text(encoding="utf-8")
         assert "Saved journal to" in debug
         assert "Loaded journal from" in debug
-        assert "(2 daily logs, 2 monthly logs)" in debug
+        assert "(2 daily logs, 2 monthly logs, 2 collections)" in debug
         assert "journal.json" not in errors
 
     def test_load_failure_is_traced_in_error_log(
