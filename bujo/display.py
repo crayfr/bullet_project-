@@ -3,7 +3,7 @@
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import date
 
-from bujo.logs import BaseLog
+from bujo.logs import BaseLog, FutureLog
 from bujo.models import (
     Collection,
     Entry,
@@ -62,7 +62,9 @@ def format_entries(entries: Iterable[Entry]) -> str:
 
 
 def format_log(log: BaseLog) -> str:
-    """Return a daily or monthly log as text: its title, then its entries.
+    """Return a log as text: its title, then its entries.
+
+    The entries of a future log are grouped under their month.
 
     Args:
         log: The log to render.
@@ -70,7 +72,15 @@ def format_log(log: BaseLog) -> str:
     Returns:
         The title, a line of dashes and one line per entry.
     """
-    return f"{log.title}\n{'-' * len(log.title)}\n{format_entries(log)}"
+    header = f"{log.title}\n{'-' * len(log.title)}"
+    if isinstance(log, FutureLog) and len(log):
+        months = [
+            f"{year:04d}-{month:02d}\n"
+            + "\n".join(f"  {format_entry(entry)}" for entry in entries)
+            for (year, month), entries in log.by_month().items()
+        ]
+        return "\n".join([header, *months])
+    return f"{header}\n{format_entries(log)}"
 
 
 def format_collection(collection: Collection) -> str:

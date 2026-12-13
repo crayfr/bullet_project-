@@ -13,8 +13,9 @@ from bujo.exceptions import (
     InvalidStateTransitionError,
     ValidationError,
 )
-from bujo.logs import BaseLog, DailyLog, MonthlyLog
-from bujo.logs.migration import migrate_task
+from bujo.logs import BaseLog, DailyLog, FutureLog, MonthlyLog
+from bujo.logs.migration import migrate_task, schedule_task
+from bujo.logs.monthly_log import month_start
 from bujo.models import (
     Collection,
     Entry,
@@ -62,6 +63,8 @@ class BulletJournal:
         """Initialize an empty journal."""
         self._daily_logs: dict[date, DailyLog] = {}
         self._monthly_logs: dict[tuple[int, int], MonthlyLog] = {}
+        # Créé au premier besoin, comme les autres logs.
+        self._future_log: FutureLog | None = None
         self._collections: dict[str, Collection] = {}
         # Tenu à jour automatiquement à chaque nouveau log ou collection.
         self._index: Index = Index()
@@ -121,6 +124,17 @@ class BulletJournal:
         if key not in self._monthly_logs:
             self._register_monthly_log(monthly_log)
         return self._monthly_logs[key]
+
+    def get_future_log(self) -> FutureLog:
+        """Return the future log of the journal.
+
+        The log is created on first access.
+        """
+        future_log = self._future_log
+        if future_log is None:
+            future_log = FutureLog()
+            self._register_future_log(future_log)
+        return future_log
 
     def add_task(
         self,
@@ -186,6 +200,25 @@ class BulletJournal:
         with _log_validation_errors("add monthly task"):
             task = Task(name, description, log_date=monthly_log.start_date)
             return self._add(monthly_log, task)
+
+    def add_future_task(
+        self,
+        name: str,
+        year: int,
+        month: int,
+        description: str = "",
+    ) -> Task:
+        """Create a task planned for a month in the future log.
+
+        Raises:
+            InvalidDateError: If ``year`` and ``month`` are not a valid month.
+        """
+        with _log_validation_errors("add future task"):
+            first_day = month_start(year, month)
+        future_log = self.get_future_log()
+        with _log_validation_errors("add future task"):
+            task = Task(name, description, log_date=first_day)
+            return self._add(future_log, task)
 
     def get_month_calendar(
         self, year: int, month: int
@@ -323,6 +356,73 @@ class BulletJournal:
         new_task = self._migrate_one(entry_id, target)
         self._register_monthly_log(target)
         return new_task
+
+    def schedule_task(self, entry_id: str, year: int, month: int) -> Task:
+        """Plan a task for a later month in the future log.
+
+        The original task becomes ``SCHEDULED`` (``<``) and a new task
+        is created in the future log under the given month.
+
+        Returns:
+            The new task, which has its own ID.
+
+        Raises:
+            EntryNotFoundError: If no entry has this ID.
+            InvalidDateError: If the month is invalid or is not after
+                the month of the task.
+            InvalidStateTransitionError: If the entry is not a task or
+                is not ``TODO``.
+        """
+        source = self._find_log(entry_id)
+        # Future log enregistré seulement si la planification réussit.
+        # "is None" et pas "or" : un log vide est faux (__len__ == 0).
+        future_log = (
+            self._future_log if self._future_log is not None else FutureLog()
+        )
+        try:
+            new_task = schedule_task(
+                source, future_log, entry_id, year, month
+            )
+        except BujoError as error:
+            logger.error("Cannot schedule entry '%s': %s", entry_id, error)
+            raise
+        self._register_future_log(future_log)
+        self._follow_in_collections(entry_id, new_task)
+        logger.info(
+            "Scheduled task '%s' (%s) from %s to %s (%s).",
+            new_task.name,
+            entry_id,
+            source.label,
+            f"{new_task.log_date:%Y-%m}",
+            new_task.id,
+        )
+        return new_task
+
+    def migrate_future_month(self, year: int, month: int) -> list[Task]:
+        """Move the pending tasks planned for a month to its monthly log.
+
+        To use when the month starts. The tasks of the future log become
+        ``MIGRATED`` and new tasks are created in the monthly log.
+
+        Returns:
+            The new tasks, empty if nothing was planned.
+
+        Raises:
+            InvalidDateError: If ``year`` and ``month`` are not a valid month.
+        """
+        with _log_validation_errors("migrate future month"):
+            wanted = MonthlyLog(year, month)
+        if self._future_log is None:
+            return []
+        tasks = [
+            task
+            for task in self._future_log.pending_tasks()
+            if task.log_date == wanted.start_date
+        ]
+        if not tasks:
+            return []
+        target = self.get_monthly_log(wanted.year, wanted.month)
+        return [self._migrate_one(task.id, target) for task in tasks]
 
     def migrate_day(self, source_date: date, target_date: date) -> list[Task]:
         """Migrate every pending task of a day to another day.
@@ -512,7 +612,8 @@ class BulletJournal:
 
         Args:
             log_date: Restrict to this daily log. If ``None``, return the
-                tasks of all daily logs, then of all monthly logs.
+                tasks of all daily logs, then of all monthly logs, then
+                of the future log.
         """
         if log_date is not None:
             daily_log = self._daily_logs.get(log_date)
@@ -538,9 +639,19 @@ class BulletJournal:
             self._index.add_monthly_log(*key)
             logger.debug("Created monthly log %s.", monthly_log.label)
 
+    def _register_future_log(self, future_log: FutureLog) -> None:
+        """Store the future log and reference it in the index."""
+        if self._future_log is None:
+            self._future_log = future_log
+            self._index.add_future_log()
+            logger.debug("Created the future log.")
+
     def _all_logs(self) -> list[BaseLog]:
-        """Return every log: daily logs first, then monthly logs."""
-        return [*self.daily_logs, *self.monthly_logs]
+        """Return every log: daily, then monthly, then the future log."""
+        logs: list[BaseLog] = [*self.daily_logs, *self.monthly_logs]
+        if self._future_log is not None:
+            logs.append(self._future_log)
+        return logs
 
     def _add(self, log: BaseLog, entry: EntryT) -> EntryT:
         """Add ``entry`` to ``log`` and log the user action."""
@@ -562,10 +673,7 @@ class BulletJournal:
         except BujoError as error:
             logger.error("Cannot migrate entry '%s': %s", entry_id, error)
             raise
-        # La copie suit l'originale dans ses collections (ex. un projet).
-        for collection in self._collections.values():
-            if entry_id in collection:
-                collection.add_entry(new_task)
+        self._follow_in_collections(entry_id, new_task)
         logger.info(
             "Migrated task '%s' (%s) from %s to %s (%s).",
             new_task.name,
@@ -575,6 +683,13 @@ class BulletJournal:
             new_task.id,
         )
         return new_task
+
+    def _follow_in_collections(self, entry_id: str, new_task: Task) -> None:
+        """Add ``new_task`` to every collection containing ``entry_id``."""
+        # La copie suit l'originale dans ses collections (ex. un projet).
+        for collection in self._collections.values():
+            if entry_id in collection:
+                collection.add_entry(new_task)
 
     def _migrate_all(self, source: BaseLog, target: BaseLog) -> list[Task]:
         """Migrate every pending task of ``source``, in order."""

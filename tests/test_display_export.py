@@ -158,3 +158,28 @@ class TestFormatIndexAndCollection:
         journal.add_to_collection(books.id, task.id)
         journal.complete_task(task.id)
         assert format_collection(books) == "Books\n-----\n× Read Dune"
+
+
+class TestFormatFutureLog:
+    """Tests for ``format_log`` on the future log."""
+
+    def test_grouped_by_month(self) -> None:
+        """Entries are listed under their month, months in order."""
+        journal = BulletJournal()
+        journal.add_future_task("Holidays", 2027, 7)
+        task = journal.add_task("Taxes", log_date=DAY)
+        journal.schedule_task(task.id, 2027, 3)
+        assert format_log(journal.get_future_log()) == (
+            "Future Log\n"
+            "----------\n"
+            "2027-03\n"
+            "  • Taxes\n"
+            "2027-07\n"
+            "  • Holidays"
+        )
+        assert format_entry(task) == "< Taxes"
+
+    def test_empty(self) -> None:
+        """An empty future log says it has no entries."""
+        text = format_log(BulletJournal().get_future_log())
+        assert text == f"Future Log\n----------\n{EMPTY_LIST_TEXT}"
