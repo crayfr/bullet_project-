@@ -9,6 +9,23 @@ from bujo.logs.base_log import BaseLog
 from bujo.models import Entry, Event
 
 
+def month_start(year: int, month: int) -> date:
+    """Return the first day of a month.
+
+    Raises:
+        InvalidDateError: If ``year`` and ``month`` are not a valid month.
+    """
+    try:
+        # bool hérite d'int : sans ce test, True serait accepté comme 1.
+        if isinstance(year, bool) or isinstance(month, bool):
+            raise TypeError("booleans are not valid year or month")
+        return date(year, month, 1)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise InvalidDateError(
+            f"Invalid month: year={year!r}, month={month!r}."
+        ) from error
+
+
 class MonthlyLog(BaseLog):
     """Represent the log of one month: its entries and its calendar."""
 
@@ -19,15 +36,7 @@ class MonthlyLog(BaseLog):
             InvalidDateError: If ``year`` and ``month`` are not a valid month.
         """
         super().__init__()
-        try:
-            # bool hérite d'int : sans ce test, True serait accepté comme 1.
-            if isinstance(year, bool) or isinstance(month, bool):
-                raise TypeError("booleans are not valid year or month")
-            self._first_day: date = date(year, month, 1)
-        except (TypeError, ValueError, OverflowError) as error:
-            raise InvalidDateError(
-                f"Invalid month: year={year!r}, month={month!r}."
-            ) from error
+        self._first_day: date = month_start(year, month)
 
     @property
     def year(self) -> int:
