@@ -168,3 +168,28 @@ class TestWriteMarkdown:
         with pytest.raises(PersistenceError):
             write_markdown("x", folder)
         assert any(r.levelno == logging.ERROR for r in caplog.records)
+
+
+class TestMarkdownFutureLog:
+    """Tests for ``log_to_markdown`` on the future log."""
+
+    def test_grouped_by_month(self) -> None:
+        """Each month gets its own sub-heading."""
+        journal = BulletJournal()
+        journal.add_future_task("Holidays", 2027, 7)
+        journal.add_future_task("Taxes", 2027, 3)
+        assert log_to_markdown(journal.get_future_log(), level=2) == (
+            "## Future Log\n\n"
+            "### 2027-03\n\n- • Taxes\n\n"
+            "### 2027-07\n\n- • Holidays\n"
+        )
+
+    def test_empty(self) -> None:
+        """An empty future log says it has no entries."""
+        text = log_to_markdown(BulletJournal().get_future_log())
+        assert text == f"# Future Log\n\n{EMPTY_LOG_MARKDOWN}\n"
+
+    def test_level_six_refused(self) -> None:
+        """Months need a sub-heading, so level 6 is refused."""
+        with pytest.raises(ValueError):
+            log_to_markdown(BulletJournal().get_future_log(), 6)
