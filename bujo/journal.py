@@ -15,7 +15,16 @@ from bujo.exceptions import (
 )
 from bujo.logs import BaseLog, DailyLog, MonthlyLog
 from bujo.logs.migration import migrate_task
-from bujo.models import Entry, Event, Note, Signifier, Task
+from bujo.models import (
+    Collection,
+    Entry,
+    Event,
+    Index,
+    IndexKind,
+    Note,
+    Signifier,
+    Task,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,12 +56,15 @@ def _check_date(day: date) -> None:
 
 
 class BulletJournal:
-    """Organize daily and monthly logs and expose the user operations."""
+    """Organize logs and collections and expose the user operations."""
 
     def __init__(self) -> None:
         """Initialize an empty journal."""
         self._daily_logs: dict[date, DailyLog] = {}
         self._monthly_logs: dict[tuple[int, int], MonthlyLog] = {}
+        self._collections: dict[str, Collection] = {}
+        # Tenu à jour automatiquement à chaque nouveau log ou collection.
+        self._index: Index = Index()
 
     @property
     def daily_logs(self) -> list[DailyLog]:
@@ -63,6 +75,23 @@ class BulletJournal:
     def monthly_logs(self) -> list[MonthlyLog]:
         """Return the existing monthly logs sorted by month."""
         return [self._monthly_logs[key] for key in sorted(self._monthly_logs)]
+
+    @property
+    def collections(self) -> list[Collection]:
+        """Return the collections sorted by name."""
+        return sorted(
+            self._collections.values(),
+            key=lambda collection: collection.name.casefold(),
+        )
+
+    @property
+    def index(self) -> Index:
+        """Return the table of contents of the journal.
+
+        It lists every daily log, monthly log and collection, and is
+        updated by the journal: do not modify it directly.
+        """
+        return self._index
 
     def get_daily_log(self, log_date: date | None = None) -> DailyLog:
         """Return the daily log of ``log_date`` (default: today).
@@ -75,8 +104,7 @@ class BulletJournal:
         day = log_date if log_date is not None else date.today()
         _check_date(day)
         if day not in self._daily_logs:
-            self._daily_logs[day] = DailyLog(day)
-            logger.debug("Created daily log %s.", day)
+            self._register_daily_log(DailyLog(day))
         return self._daily_logs[day]
 
     def get_monthly_log(self, year: int, month: int) -> MonthlyLog:
@@ -91,8 +119,7 @@ class BulletJournal:
             monthly_log = MonthlyLog(year, month)
         key = (monthly_log.year, monthly_log.month)
         if key not in self._monthly_logs:
-            self._monthly_logs[key] = monthly_log
-            logger.debug("Created monthly log %s.", monthly_log.label)
+            self._register_monthly_log(monthly_log)
         return self._monthly_logs[key]
 
     def add_task(
@@ -271,7 +298,7 @@ class BulletJournal:
         # Log cible enregistré seulement si la migration réussit.
         target = self._daily_logs.get(target_date, DailyLog(target_date))
         new_task = self._migrate_one(entry_id, target)
-        self._daily_logs[target_date] = target
+        self._register_daily_log(target)
         return new_task
 
     def migrate_task_to_month(
@@ -294,7 +321,7 @@ class BulletJournal:
         key = (target.year, target.month)
         target = self._monthly_logs.get(key, target)
         new_task = self._migrate_one(entry_id, target)
-        self._monthly_logs[key] = target
+        self._register_monthly_log(target)
         return new_task
 
     def migrate_day(self, source_date: date, target_date: date) -> list[Task]:
@@ -336,13 +363,145 @@ class BulletJournal:
             source, self.get_monthly_log(*source.next_month())
         )
 
+    def create_collection(
+        self, name: str, description: str = ""
+    ) -> Collection:
+        """Create a thematic collection (reading list, project...).
+
+        Raises:
+            EmptyNameError: If ``name`` is empty.
+        """
+        with _log_validation_errors("create collection"):
+            collection = Collection(name, description)
+        return self.add_collection(collection)
+
+    def add_collection(self, collection: Collection) -> Collection:
+        """Add an existing collection, for example one loaded from a file.
+
+        Its entries must already be in the logs of the journal.
+
+        Raises:
+            ValidationError: If it is not a ``Collection`` or its ID is
+                already used.
+            EntryNotFoundError: If one of its entries is not in a log.
+        """
+        with _log_validation_errors("add collection"):
+            if not isinstance(collection, Collection):
+                raise ValidationError(
+                    f"Expected a Collection, got {type(collection).__name__}."
+                )
+            if collection.id in self._collections:
+                raise ValidationError(
+                    f"Collection '{collection.id}' is already in the journal."
+                )
+        for entry_id in collection.entry_ids:
+            # Une collection ne fait que référencer des entrées des logs.
+            if self.get_entry(entry_id) is not collection.get_entry(entry_id):
+                logger.error(
+                    "Entry '%s' of collection '%s' is a different object.",
+                    entry_id,
+                    collection.name,
+                )
+                raise ValidationError(
+                    f"Entry '{entry_id}' of collection '{collection.name}' "
+                    f"is not the one stored in the journal."
+                )
+        self._collections[collection.id] = collection
+        self._index.add_collection(collection)
+        logger.info(
+            "Added collection '%s' (%s).", collection.name, collection.id
+        )
+        return collection
+
+    def get_collection(self, collection_id: str) -> Collection:
+        """Return the collection with the given ID.
+
+        Raises:
+            EntryNotFoundError: If no collection has this ID.
+        """
+        try:
+            return self._collections[collection_id]
+        except (KeyError, TypeError):
+            logger.error("Collection '%s' not found.", collection_id)
+            raise EntryNotFoundError(
+                f"No collection with ID '{collection_id}'."
+            ) from None
+
+    def delete_collection(self, collection_id: str) -> Collection:
+        """Delete a collection and return it.
+
+        Its entries stay in their logs.
+
+        Raises:
+            EntryNotFoundError: If no collection has this ID.
+        """
+        collection = self.get_collection(collection_id)
+        del self._collections[collection_id]
+        self._index.remove(IndexKind.COLLECTION, collection_id)
+        logger.info(
+            "Deleted collection '%s' (%s).", collection.name, collection_id
+        )
+        return collection
+
+    def add_to_collection(self, collection_id: str, entry_id: str) -> Entry:
+        """Put an entry of the journal in a collection and return it.
+
+        Raises:
+            EntryNotFoundError: If the collection or the entry is unknown.
+            ValidationError: If the entry is already in the collection.
+        """
+        collection = self.get_collection(collection_id)
+        entry = self.get_entry(entry_id)
+        with _log_validation_errors("add entry to collection"):
+            collection.add_entry(entry)
+        logger.info(
+            "Added %s '%s' (%s) to collection '%s'.",
+            entry.entry_type,
+            entry.name,
+            entry_id,
+            collection.name,
+        )
+        return entry
+
+    def remove_from_collection(
+        self, collection_id: str, entry_id: str
+    ) -> Entry:
+        """Take an entry out of a collection and return it.
+
+        The entry stays in its log.
+
+        Raises:
+            EntryNotFoundError: If the collection is unknown or does not
+                contain the entry.
+        """
+        collection = self.get_collection(collection_id)
+        try:
+            entry = collection.remove_entry(entry_id)
+        except EntryNotFoundError as error:
+            logger.error("Cannot remove from collection: %s", error)
+            raise
+        logger.info(
+            "Removed %s '%s' (%s) from collection '%s'.",
+            entry.entry_type,
+            entry.name,
+            entry_id,
+            collection.name,
+        )
+        return entry
+
     def delete_entry(self, entry_id: str) -> Entry:
         """Delete the entry with the given ID and return it.
+
+        The entry is also removed from every collection.
 
         Raises:
             EntryNotFoundError: If no entry has this ID.
         """
         entry = self._find_log(entry_id).remove_entry(entry_id)
+        # Sinon une collection garderait une entrée qui n'existe plus.
+        for collection in self._collections.values():
+            if entry_id in collection:
+                collection.remove_entry(entry_id)
         logger.info(
             "Deleted %s '%s' (%s).", entry.entry_type, entry.name, entry_id
         )
@@ -363,6 +522,21 @@ class BulletJournal:
             for log in self._all_logs()
             for task in log.pending_tasks()
         ]
+
+    def _register_daily_log(self, daily_log: DailyLog) -> None:
+        """Store a new daily log and reference it in the index."""
+        if daily_log.log_date not in self._daily_logs:
+            self._daily_logs[daily_log.log_date] = daily_log
+            self._index.add_daily_log(daily_log.log_date)
+            logger.debug("Created daily log %s.", daily_log.label)
+
+    def _register_monthly_log(self, monthly_log: MonthlyLog) -> None:
+        """Store a new monthly log and reference it in the index."""
+        key = (monthly_log.year, monthly_log.month)
+        if key not in self._monthly_logs:
+            self._monthly_logs[key] = monthly_log
+            self._index.add_monthly_log(*key)
+            logger.debug("Created monthly log %s.", monthly_log.label)
 
     def _all_logs(self) -> list[BaseLog]:
         """Return every log: daily logs first, then monthly logs."""
@@ -388,6 +562,10 @@ class BulletJournal:
         except BujoError as error:
             logger.error("Cannot migrate entry '%s': %s", entry_id, error)
             raise
+        # La copie suit l'originale dans ses collections (ex. un projet).
+        for collection in self._collections.values():
+            if entry_id in collection:
+                collection.add_entry(new_task)
         logger.info(
             "Migrated task '%s' (%s) from %s to %s (%s).",
             new_task.name,

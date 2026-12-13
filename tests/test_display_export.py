@@ -7,8 +7,10 @@ import pytest
 from bujo.display import (
     EMPTY_LIST_TEXT,
     format_calendar,
+    format_collection,
     format_entries,
     format_entry,
+    format_index,
     format_log,
 )
 from bujo.journal import BulletJournal
@@ -124,3 +126,35 @@ class TestFormatLog:
         assert len(lines) == 31
         assert lines[5] == "06 Sun"
         assert lines[6] == "07 Mon  ○ Review (18:30), ○ Dinner (20:00)"
+
+
+class TestFormatIndexAndCollection:
+    """Tests for ``format_index`` and ``format_collection``."""
+
+    def test_empty_index(self) -> None:
+        """An empty index gives a readable message."""
+        assert format_index(BulletJournal().index) == "Empty index."
+
+    def test_index_sections(self) -> None:
+        """Sections follow the index order and skip empty ones."""
+        journal = BulletJournal()
+        journal.add_task("A", log_date=DAY)
+        journal.add_monthly_task("B", 2026, 12)
+        journal.create_collection("Books")
+        assert format_index(journal.index) == (
+            "Monthly:\n"
+            "  Monthly Log — 2026-12\n"
+            "Daily:\n"
+            "  Daily Log — 2026-12-07\n"
+            "Collection:\n"
+            "  Books"
+        )
+
+    def test_collection(self) -> None:
+        """A collection shows its name and its entries."""
+        journal = BulletJournal()
+        books = journal.create_collection("Books")
+        task = journal.add_task("Read Dune", log_date=DAY)
+        journal.add_to_collection(books.id, task.id)
+        journal.complete_task(task.id)
+        assert format_collection(books) == "Books\n-----\n× Read Dune"

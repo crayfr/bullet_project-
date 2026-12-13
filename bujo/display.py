@@ -4,7 +4,16 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import date
 
 from bujo.logs import BaseLog
-from bujo.models import Entry, Event, Signifier, Task, TaskStatus
+from bujo.models import (
+    Collection,
+    Entry,
+    Event,
+    Index,
+    IndexKind,
+    Signifier,
+    Task,
+    TaskStatus,
+)
 
 EMPTY_LIST_TEXT: str = "No entries."
 # Noms fixes : strftime("%a") dépendrait de la langue du système.
@@ -62,6 +71,39 @@ def format_log(log: BaseLog) -> str:
         The title, a line of dashes and one line per entry.
     """
     return f"{log.title}\n{'-' * len(log.title)}\n{format_entries(log)}"
+
+
+def format_collection(collection: Collection) -> str:
+    """Return a collection as text: its name, then its entries.
+
+    Args:
+        collection: The collection to render.
+
+    Returns:
+        The name, a line of dashes and one line per entry.
+    """
+    return (
+        f"{collection.name}\n{'-' * len(collection.name)}\n"
+        f"{format_entries(collection)}"
+    )
+
+
+def format_index(index: Index) -> str:
+    """Return the table of contents, grouped by section.
+
+    Args:
+        index: The index of the journal.
+
+    Returns:
+        One heading per non-empty section, then one line per item.
+    """
+    sections: list[str] = []
+    for kind in IndexKind:
+        titles = [f"  {item.title}" for item in index.items(kind)]
+        if titles:
+            heading = f"{kind.value.capitalize()}:"
+            sections.append("\n".join([heading, *titles]))
+    return "\n".join(sections) if sections else "Empty index."
 
 
 def format_calendar(calendar: Mapping[date, Sequence[Event]]) -> str:
