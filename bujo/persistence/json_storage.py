@@ -25,15 +25,24 @@ from typing import Any, NoReturn, TypeVar
 from bujo.exceptions import BujoError, PersistenceError
 from bujo.journal import BulletJournal
 from bujo.logs import BaseLog, MonthlyLog
-from bujo.models import Entry, Event, Note, Signifier, Task, TaskStatus
+from bujo.models import (
+    Collection,
+    Entry,
+    Event,
+    Note,
+    Signifier,
+    Task,
+    TaskStatus,
+)
 
 logger = logging.getLogger(__name__)
 
 FORMAT_NAME: str = "bujo-journal"
-FORMAT_VERSION: int = 2
-# Versions encore lisibles : la 1 (avant les Monthly Logs) reste chargeable
-# pour qu'une ancienne sauvegarde ne soit pas perdue après une mise à jour.
-SUPPORTED_VERSIONS: frozenset[int] = frozenset({1, 2})
+FORMAT_VERSION: int = 3
+# Versions encore lisibles : la 1 (avant les Monthly Logs) et la 2 (avant les
+# collections) restent chargeables pour qu'une ancienne sauvegarde ne soit pas
+# perdue après une mise à jour.
+SUPPORTED_VERSIONS: frozenset[int] = frozenset({1, 2, 3})
 MAX_FILE_SIZE: int = 10 * 1024 * 1024  # 10 Mio
 FILE_PERMISSIONS: int = 0o600  # lecture/écriture pour le propriétaire seul
 
@@ -57,12 +66,17 @@ _ENTRY_KEYS: dict[str, frozenset[str]] = {
 _V1_DOCUMENT_KEYS: frozenset[str] = frozenset(
     {"format", "version", "saved_at", "daily_logs"}
 )
+_V2_DOCUMENT_KEYS: frozenset[str] = _V1_DOCUMENT_KEYS | {"monthly_logs"}
 _DOCUMENT_KEYS: dict[int, frozenset[str]] = {
     1: _V1_DOCUMENT_KEYS,
-    2: _V1_DOCUMENT_KEYS | {"monthly_logs"},
+    2: _V2_DOCUMENT_KEYS,
+    3: _V2_DOCUMENT_KEYS | {"collections"},
 }
 _DAILY_LOG_KEYS: frozenset[str] = frozenset({"date", "entries"})
 _MONTHLY_LOG_KEYS: frozenset[str] = frozenset({"year", "month", "entries"})
+_COLLECTION_KEYS: frozenset[str] = frozenset(
+    {"id", "name", "description", "created_at", "entry_ids"}
+)
 
 T = TypeVar("T")
 
@@ -235,17 +249,41 @@ def entry_from_dict(data: Any, where: str = "entry") -> Entry:
 # ---------------------------------------------------------------------------
 
 
+def _check_collections(journal: BulletJournal) -> None:
+    """Ensure every collection only references entries of the logs.
+
+    Raises:
+        PersistenceError: If an entry of a collection is in no log.
+    """
+    logs: list[BaseLog] = [*journal.daily_logs, *journal.monthly_logs]
+    for collection in journal.collections:
+        for entry_id in collection.entry_ids:
+            if not any(entry_id in log for log in logs):
+                raise PersistenceError(
+                    f"Collection '{collection.name}' references entry "
+                    f"'{entry_id}', which is not in any saved log."
+                )
+
+
 def journal_to_dict(journal: BulletJournal) -> dict[str, Any]:
     """Convert a journal into a JSON-compatible document.
+
+    Collections only store the IDs of their entries. The index is not
+    saved: the journal rebuilds it when logs and collections are loaded.
 
     Args:
         journal: Journal to serialize.
 
     Returns:
         A dictionary with the format name, the format version, the save
-        timestamp, the daily logs sorted by date and the monthly logs
-        sorted by month.
+        timestamp, the daily logs sorted by date, the monthly logs
+        sorted by month and the collections sorted by name.
+
+    Raises:
+        PersistenceError: If a collection references an entry that is in
+            no log, since the document could not be loaded back.
     """
+    _check_collections(journal)
     return {
         "format": FORMAT_NAME,
         "version": FORMAT_VERSION,
@@ -265,11 +303,14 @@ def journal_to_dict(journal: BulletJournal) -> dict[str, Any]:
             }
             for monthly_log in journal.monthly_logs
         ],
+        "collections": [
+            collection.to_dict() for collection in journal.collections
+        ],
     }
 
 
 def _load_entries(
-    raw_entries: Any, log: BaseLog, where: str, seen_ids: set[str]
+    raw_entries: Any, log: BaseLog, where: str, loaded: dict[str, Entry]
 ) -> None:
     """Rebuild the entries of one log and add them to ``log``.
 
@@ -277,7 +318,7 @@ def _load_entries(
         raw_entries: Serialized entries of the log.
         log: Daily or monthly log receiving the entries.
         where: Location of the log in the document, for error messages.
-        seen_ids: IDs already loaded from the other logs, updated in place.
+        loaded: Entries of the whole journal by ID, updated in place.
 
     Raises:
         PersistenceError: If an entry is invalid, has an ID already used
@@ -290,7 +331,7 @@ def _load_entries(
         entry = entry_from_dict(raw_entry, entry_where)
         # Un ID doit être unique dans tout le journal (jours ET mois) :
         # sinon la recherche par ID devient ambiguë.
-        if entry.id in seen_ids:
+        if entry.id in loaded:
             _fail(f"{entry_where}.id", f"duplicate ID {entry.id!r}.")
         if not log.covers(entry.log_date):
             _fail(
@@ -298,59 +339,16 @@ def _load_entries(
                 f"{entry.log_date} does not match the {log.kind} log "
                 f"{log.label}.",
             )
-        seen_ids.add(entry.id)
-        log.add_entry(entry)
+        loaded[entry.id] = log.add_entry(entry)
 
 
-def _check_envelope(data: dict[str, Any]) -> int:
-    """Validate the format, version and save time; return the version."""
-    if "version" not in data:
-        _fail("document", "missing field(s) ['version'].")
-    version = data["version"]
-    # bool hérite de int : True ne doit pas passer pour la version 1.
-    if isinstance(version, bool) or version not in SUPPORTED_VERSIONS:
-        _fail(
-            "document.version",
-            f"unsupported version {version!r} "
-            f"(expected one of {sorted(SUPPORTED_VERSIONS)}).",
-        )
-    _check_keys(data, _DOCUMENT_KEYS[version], "document")
-    if data["format"] != FORMAT_NAME:
-        _fail("document.format", f"expected {FORMAT_NAME!r}.")
-    _parse(
-        data["saved_at"],
-        datetime.fromisoformat,
-        "ISO datetime",
-        "document.saved_at",
-    )
-    return version
-
-
-def journal_from_dict(data: Any) -> BulletJournal:
-    """Rebuild a journal from a document made by ``journal_to_dict``.
-
-    Documents of version 1, written before monthly logs existed, are
-    still accepted: they simply give a journal without monthly logs.
-
-    Args:
-        data: Decoded JSON document.
-
-    Returns:
-        A new ``BulletJournal`` containing every saved entry.
-
-    Raises:
-        PersistenceError: If the document is invalid, from an unsupported
-            version, or contains duplicate logs or entry IDs.
-    """
-    data = _require_dict(data, "document")
-    version = _check_envelope(data)
-
-    journal = BulletJournal()
-    seen_ids: set[str] = set()
-
+def _load_daily_logs(
+    raw_logs: Any, journal: BulletJournal, loaded: dict[str, Entry]
+) -> None:
+    """Rebuild the daily logs of the document into ``journal``."""
     seen_dates: set[date] = set()
     for i, raw_log in enumerate(
-        _require_list(data["daily_logs"], "document.daily_logs")
+        _require_list(raw_logs, "document.daily_logs")
     ):
         where = f"daily_logs[{i}]"
         raw_log = _require_dict(raw_log, where)
@@ -360,18 +358,17 @@ def journal_from_dict(data: Any) -> BulletJournal:
             _fail(f"{where}.date", f"duplicate daily log {log_date}.")
         seen_dates.add(log_date)
         _load_entries(
-            raw_log["entries"],
-            journal.get_daily_log(log_date),
-            where,
-            seen_ids,
+            raw_log["entries"], journal.get_daily_log(log_date), where, loaded
         )
 
-    if version == 1:
-        return journal
 
+def _load_monthly_logs(
+    raw_logs: Any, journal: BulletJournal, loaded: dict[str, Entry]
+) -> None:
+    """Rebuild the monthly logs of the document into ``journal``."""
     seen_months: set[tuple[int, int]] = set()
     for i, raw_log in enumerate(
-        _require_list(data["monthly_logs"], "document.monthly_logs")
+        _require_list(raw_logs, "document.monthly_logs")
     ):
         where = f"monthly_logs[{i}]"
         raw_log = _require_dict(raw_log, where)
@@ -393,8 +390,122 @@ def journal_from_dict(data: Any) -> BulletJournal:
             raw_log["entries"],
             journal.get_monthly_log(year, month),
             where,
-            seen_ids,
+            loaded,
         )
+
+
+def _load_collections(
+    raw_collections: Any, journal: BulletJournal, loaded: dict[str, Entry]
+) -> None:
+    """Rebuild the collections of the document into ``journal``.
+
+    Args:
+        raw_collections: Serialized collections of the document.
+        journal: Journal whose logs are already loaded.
+        loaded: Entries of the logs by ID, referenced by the collections.
+
+    Raises:
+        PersistenceError: If a collection is invalid, has an ID already
+            used, or references an unknown entry or twice the same one.
+    """
+    seen_ids: set[str] = set()
+    for i, raw in enumerate(
+        _require_list(raw_collections, "document.collections")
+    ):
+        where = f"collections[{i}]"
+        raw = _require_dict(raw, where)
+        _check_keys(raw, _COLLECTION_KEYS, where)
+        fields: dict[str, Any] = {
+            "name": _require_str(raw["name"], f"{where}.name"),
+            "description": _require_str(
+                raw["description"], f"{where}.description"
+            ),
+            "collection_id": _require_str(raw["id"], f"{where}.id"),
+            "created_at": _parse(
+                raw["created_at"],
+                datetime.fromisoformat,
+                "ISO datetime",
+                f"{where}.created_at",
+            ),
+        }
+        try:
+            collection = Collection(**fields)
+        except BujoError as error:
+            raise PersistenceError(
+                f"Invalid journal data at {where}: {error}"
+            ) from error
+        if collection.id in seen_ids:
+            _fail(f"{where}.id", f"duplicate collection {collection.id!r}.")
+        seen_ids.add(collection.id)
+
+        for j, raw_id in enumerate(
+            _require_list(raw["entry_ids"], f"{where}.entry_ids")
+        ):
+            id_where = f"{where}.entry_ids[{j}]"
+            entry_id = _require_str(raw_id, id_where)
+            if entry_id not in loaded:
+                _fail(id_where, f"unknown entry {entry_id!r}.")
+            if entry_id in collection:
+                _fail(id_where, f"duplicate entry {entry_id!r}.")
+            # Même objet que dans le log, pas une copie : terminer la tâche
+            # dans le log la termine aussi dans la collection.
+            collection.add_entry(loaded[entry_id])
+        journal.add_collection(collection)
+
+
+def _check_envelope(data: dict[str, Any]) -> int:
+    """Validate the format, version and save time; return the version."""
+    if "version" not in data:
+        _fail("document", "missing field(s) ['version'].")
+    version = data["version"]
+    # type() et pas isinstance : bool hérite de int (True passerait pour la
+    # version 1), et une liste ferait planter le test "in" (non hashable).
+    if type(version) is not int or version not in SUPPORTED_VERSIONS:
+        _fail(
+            "document.version",
+            f"unsupported version {version!r} "
+            f"(expected one of {sorted(SUPPORTED_VERSIONS)}).",
+        )
+    _check_keys(data, _DOCUMENT_KEYS[version], "document")
+    if data["format"] != FORMAT_NAME:
+        _fail("document.format", f"expected {FORMAT_NAME!r}.")
+    _parse(
+        data["saved_at"],
+        datetime.fromisoformat,
+        "ISO datetime",
+        "document.saved_at",
+    )
+    return version
+
+
+def journal_from_dict(data: Any) -> BulletJournal:
+    """Rebuild a journal from a document made by ``journal_to_dict``.
+
+    Older documents are still accepted: version 1 has no monthly logs,
+    and versions 1 and 2 have no collections.
+
+    Args:
+        data: Decoded JSON document.
+
+    Returns:
+        A new ``BulletJournal`` containing every saved entry.
+
+    Raises:
+        PersistenceError: If the document is invalid, from an unsupported
+            version, contains duplicate logs or IDs, or has a collection
+            referencing an unknown entry.
+    """
+    data = _require_dict(data, "document")
+    version = _check_envelope(data)
+
+    journal = BulletJournal()
+    loaded: dict[str, Entry] = {}
+    _load_daily_logs(data["daily_logs"], journal, loaded)
+    if version >= 2:
+        _load_monthly_logs(data["monthly_logs"], journal, loaded)
+    if version >= 3:
+        # En dernier : les collections référencent les entrées des logs.
+        _load_collections(data["collections"], journal, loaded)
     return journal
 
 
@@ -468,10 +579,16 @@ class JsonStorage:
             journal: Journal to save.
 
         Raises:
-            PersistenceError: If the file cannot be written.
+            PersistenceError: If the file cannot be written, or if a
+                collection references an entry that is in no log.
         """
+        try:
+            document = journal_to_dict(journal)
+        except PersistenceError as error:
+            logger.error("Cannot save journal to %s: %s", self._path, error)
+            raise
         text = json.dumps(
-            journal_to_dict(journal),
+            document,
             ensure_ascii=False,
             indent=2,
             allow_nan=False,
@@ -500,10 +617,12 @@ class JsonStorage:
                 f"Cannot save journal to {self._path}: {error}"
             ) from error
         logger.info(
-            "Saved journal to %s (%d daily logs, %d monthly logs).",
+            "Saved journal to %s "
+            "(%d daily logs, %d monthly logs, %d collections).",
             self._path,
             len(journal.daily_logs),
             len(journal.monthly_logs),
+            len(journal.collections),
         )
 
     def load(self) -> BulletJournal:
@@ -522,10 +641,12 @@ class JsonStorage:
             logger.error("Cannot load journal from %s: %s", self._path, error)
             raise
         logger.info(
-            "Loaded journal from %s (%d daily logs, %d monthly logs).",
+            "Loaded journal from %s "
+            "(%d daily logs, %d monthly logs, %d collections).",
             self._path,
             len(journal.daily_logs),
             len(journal.monthly_logs),
+            len(journal.collections),
         )
         return journal
 

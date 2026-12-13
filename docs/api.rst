@@ -36,6 +36,12 @@ Affichage (Rapid Logging)
 .. automodule:: bujo.display
    :members:
 
+Export Markdown
+---------------
+
+.. automodule:: bujo.export
+   :members:
+
 Modèles
 -------
 
