@@ -1,0 +1,5 @@
+2026-12-17 08:09:50,153 | ERROR    | bujo.journal | Entry 'id-inexistant' not found in the journal.
+2026-12-17 08:09:50,153 | ERROR    | bujo.journal | Cannot add task: Entry name must be a non-empty string.
+2026-12-17 08:09:50,153 | ERROR    | bujo.journal | Cannot complete task 'Séance de sport' (054ef418-f226-42c8-b417-85695e8ac8aa) from status CANCELLED.
+2026-12-17 08:09:50,153 | ERROR    | bujo.journal | Cannot schedule entry '1743b321-dc31-4434-8163-941c597dc031': Task '1743b321-dc31-4434-8163-941c597dc031' of 2026-12-09 can only be scheduled to a later month, not 2026-11.
+2026-12-17 08:09:50,154 | ERROR    | bujo.persistence.json_storage | Cannot load journal from demo_output/corrompu.json: Journal file demo_output/corrompu.json is not valid JSON: Expecting ',' delimiter: line 1 column 26 (char 25)

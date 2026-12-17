@@ -81,6 +81,25 @@ except EntryNotFoundError as error:
     print(error)
 ```
 
+## Démonstration
+
+Le script `demo.py` déroule une semaine réaliste : Daily, Monthly et Future
+Logs, migrations, planification, collections, recherche, export Markdown,
+sauvegarde puis rechargement JSON. Il fait aussi quelques erreurs exprès pour
+montrer leur gestion.
+
+```bash
+python demo.py
+```
+
+Il produit les fichiers de log livrés avec le projet :
+
+- `logs/debug.log` : toutes les actions (niveaux DEBUG à ERROR) ;
+- `logs/errors.log` : uniquement les erreurs (ERROR et CRITICAL).
+
+Les deux fichiers sont vidés au début de chaque exécution. Le journal JSON et
+l'export Markdown sont écrits dans `demo_output/`, ignoré par git.
+
 ## Sauvegarde et rechargement (JSON)
 
 Le journal se sauvegarde dans un fichier **JSON** lisible (jamais avec
