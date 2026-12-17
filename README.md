@@ -112,14 +112,16 @@ Garanties de sécurité :
   pendant la sauvegarde ne corrompt jamais le fichier précédent ;
 - fichier limité à 10 Mio, encodé en UTF-8, extension `.json` obligatoire.
 
-Contenu du fichier : les **Daily Logs** (`daily_logs`) et les **Monthly Logs**
-(`monthly_logs`) avec toutes leurs entrées, puis les **collections**
-(`collections`), qui ne stockent que les identifiants de leurs entrées
-(`entry_ids`). L'index n'est pas enregistré : il est reconstruit au chargement.
+Contenu du fichier : les **Daily Logs** (`daily_logs`), les **Monthly Logs**
+(`monthly_logs`) et le **Future Log** (`future_log`, `null` s'il n'a jamais été
+ouvert) avec toutes leurs entrées, puis les **collections** (`collections`), qui
+ne stockent que les identifiants de leurs entrées (`entry_ids`). L'index n'est
+pas enregistré : il est reconstruit au chargement.
 
-Le fichier porte un numéro de version (`version: 3`). Les sauvegardes plus
-anciennes restent lisibles (version 1 : sans Monthly Logs ni collections ;
-version 2 : sans collections) et passent en version 3 à la sauvegarde suivante.
+Le fichier porte un numéro de version (`version: 4`). Les sauvegardes plus
+anciennes restent lisibles (version 1 : sans Monthly Logs ; version 2 : sans
+collections ; version 3 : sans Future Log) et passent en version 4 à la
+sauvegarde suivante.
 
 ## Rapid Logging
 

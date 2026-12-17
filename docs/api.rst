@@ -24,6 +24,10 @@ Logs
    :members:
    :show-inheritance:
 
+.. automodule:: bujo.logs.future_log
+   :members:
+   :show-inheritance:
+
 Migration
 ---------
 
