@@ -24,11 +24,12 @@ from typing import Any, NoReturn, TypeVar
 
 from bujo.exceptions import BujoError, PersistenceError
 from bujo.journal import BulletJournal
-from bujo.logs import BaseLog, MonthlyLog
+from bujo.logs import BaseLog, FutureLog, MonthlyLog
 from bujo.models import (
     Collection,
     Entry,
     Event,
+    IndexKind,
     Note,
     Signifier,
     Task,
@@ -38,11 +39,11 @@ from bujo.models import (
 logger = logging.getLogger(__name__)
 
 FORMAT_NAME: str = "bujo-journal"
-FORMAT_VERSION: int = 3
-# Versions encore lisibles : la 1 (avant les Monthly Logs) et la 2 (avant les
-# collections) restent chargeables pour qu'une ancienne sauvegarde ne soit pas
-# perdue après une mise à jour.
-SUPPORTED_VERSIONS: frozenset[int] = frozenset({1, 2, 3})
+FORMAT_VERSION: int = 4
+# Versions encore lisibles : 1 (avant les Monthly Logs), 2 (avant les
+# collections) et 3 (avant le Future Log) restent chargeables pour qu'une
+# ancienne sauvegarde ne soit pas perdue après une mise à jour.
+SUPPORTED_VERSIONS: frozenset[int] = frozenset({1, 2, 3, 4})
 MAX_FILE_SIZE: int = 10 * 1024 * 1024  # 10 Mio
 FILE_PERMISSIONS: int = 0o600  # lecture/écriture pour le propriétaire seul
 
@@ -71,9 +72,11 @@ _DOCUMENT_KEYS: dict[int, frozenset[str]] = {
     1: _V1_DOCUMENT_KEYS,
     2: _V2_DOCUMENT_KEYS,
     3: _V2_DOCUMENT_KEYS | {"collections"},
+    4: _V2_DOCUMENT_KEYS | {"collections", "future_log"},
 }
 _DAILY_LOG_KEYS: frozenset[str] = frozenset({"date", "entries"})
 _MONTHLY_LOG_KEYS: frozenset[str] = frozenset({"year", "month", "entries"})
+_FUTURE_LOG_KEYS: frozenset[str] = frozenset({"entries"})
 _COLLECTION_KEYS: frozenset[str] = frozenset(
     {"id", "name", "description", "created_at", "entry_ids"}
 )
@@ -249,6 +252,17 @@ def entry_from_dict(data: Any, where: str = "entry") -> Entry:
 # ---------------------------------------------------------------------------
 
 
+def _future_log(journal: BulletJournal) -> FutureLog | None:
+    """Return the future log of ``journal``, or ``None`` if never opened.
+
+    ``get_future_log()`` would create it: the index tells whether it
+    exists, so saving does not change the journal.
+    """
+    if journal.index.items(IndexKind.FUTURE):
+        return journal.get_future_log()
+    return None
+
+
 def _check_collections(journal: BulletJournal) -> None:
     """Ensure every collection only references entries of the logs.
 
@@ -256,6 +270,9 @@ def _check_collections(journal: BulletJournal) -> None:
         PersistenceError: If an entry of a collection is in no log.
     """
     logs: list[BaseLog] = [*journal.daily_logs, *journal.monthly_logs]
+    future_log = _future_log(journal)
+    if future_log is not None:
+        logs.append(future_log)
     for collection in journal.collections:
         for entry_id in collection.entry_ids:
             if not any(entry_id in log for log in logs):
@@ -277,7 +294,8 @@ def journal_to_dict(journal: BulletJournal) -> dict[str, Any]:
     Returns:
         A dictionary with the format name, the format version, the save
         timestamp, the daily logs sorted by date, the monthly logs
-        sorted by month and the collections sorted by name.
+        sorted by month, the collections sorted by name and the future
+        log (``None`` if it was never opened).
 
     Raises:
         PersistenceError: If a collection references an entry that is in
@@ -306,6 +324,13 @@ def journal_to_dict(journal: BulletJournal) -> dict[str, Any]:
         "collections": [
             collection.to_dict() for collection in journal.collections
         ],
+        # null si le Future Log n'a jamais été ouvert : le recharger vide
+        # l'ajouterait à l'index, qui ne serait plus identique.
+        "future_log": (
+            None
+            if (future_log := _future_log(journal)) is None
+            else {"entries": [entry.to_dict() for entry in future_log]}
+        ),
     }
 
 
@@ -392,6 +417,19 @@ def _load_monthly_logs(
             where,
             loaded,
         )
+
+
+def _load_future_log(
+    raw_log: Any, journal: BulletJournal, loaded: dict[str, Entry]
+) -> None:
+    """Rebuild the future log of the document into ``journal``."""
+    if raw_log is None:
+        return
+    raw_log = _require_dict(raw_log, "future_log")
+    _check_keys(raw_log, _FUTURE_LOG_KEYS, "future_log")
+    _load_entries(
+        raw_log["entries"], journal.get_future_log(), "future_log", loaded
+    )
 
 
 def _load_collections(
@@ -482,7 +520,8 @@ def journal_from_dict(data: Any) -> BulletJournal:
     """Rebuild a journal from a document made by ``journal_to_dict``.
 
     Older documents are still accepted: version 1 has no monthly logs,
-    and versions 1 and 2 have no collections.
+    versions 1 and 2 have no collections and versions 1 to 3 have no
+    future log.
 
     Args:
         data: Decoded JSON document.
@@ -503,6 +542,8 @@ def journal_from_dict(data: Any) -> BulletJournal:
     _load_daily_logs(data["daily_logs"], journal, loaded)
     if version >= 2:
         _load_monthly_logs(data["monthly_logs"], journal, loaded)
+    if version >= 4:
+        _load_future_log(data["future_log"], journal, loaded)
     if version >= 3:
         # En dernier : les collections référencent les entrées des logs.
         _load_collections(data["collections"], journal, loaded)

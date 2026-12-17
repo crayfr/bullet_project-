@@ -20,7 +20,7 @@ from bujo.logging_config import (
     reset_logging,
     setup_logging,
 )
-from bujo.models import Event, Note, Signifier, Task, TaskStatus
+from bujo.models import Event, IndexKind, Note, Signifier, Task, TaskStatus
 from bujo.persistence import (
     FORMAT_NAME,
     FORMAT_VERSION,
@@ -73,6 +73,8 @@ def journal() -> BulletJournal:
     journal.add_to_collection(python.id, revise.id)
     journal.add_to_collection(python.id, rent.id)
     journal.create_collection("Lecture")
+    # Future Log : une tâche notée directement pour mars 2027.
+    journal.add_future_task("Renouveler le passeport", 2027, 3)
     return journal
 
 
@@ -161,6 +163,7 @@ class TestRoundTrip:
         assert [task.name for task in pending] == [
             "Courses",
             "Réserver le train",
+            "Renouveler le passeport",
         ]
         for task in pending:
             loaded.complete_task(task.id)
@@ -410,7 +413,7 @@ COLLECTION = ["collections", 1]  # "Projet Python", après "Lecture"
 INVALID_DOCUMENTS: dict[str, tuple[Callable[[Document], None], str]] = {
     # Enveloppe
     "unknown format": (_set(["format"], "other-app"), "document.format"),
-    "future version": (_set(["version"], 4), "unsupported version"),
+    "future version": (_set(["version"], 5), "unsupported version"),
     "missing version": (_delete(["version"]), "missing field"),
     "version as text": (_set(["version"], "1"), "unsupported version"),
     "version as bool": (_set(["version"], True), "unsupported version"),
@@ -519,6 +522,20 @@ INVALID_DOCUMENTS: dict[str, tuple[Callable[[Document], None], str]] = {
     "unknown entry_id": (
         _set([*COLLECTION, "entry_ids", 0], "inconnu"),
         r"collections\[1\]\.entry_ids\[0\]: unknown entry",
+    ),
+    # Future Log
+    "future_log not object": (_set(["future_log"], []), "expected an object"),
+    "future_log extra field": (
+        _set(["future_log", "months"], []),
+        "unknown field",
+    ),
+    "future entries not list": (
+        _set(["future_log", "entries"], None),
+        "expected a list",
+    ),
+    "future entry mid-month": (
+        _set(["future_log", "entries", 0, "log_date"], "2027-03-15"),
+        "does not match the future log",
     ),
     # Cohérence
     "entry in wrong log": (
@@ -766,12 +783,90 @@ class TestCollections:
         assert "Cannot save journal to" in errors
 
 
+class TestFutureLog:
+    """The future log survives a save and a reload."""
+
+    def test_planned_tasks_are_not_lost(
+        self, journal: BulletJournal, storage: JsonStorage
+    ) -> None:
+        """Entries keep their month, status and ID."""
+        task = journal.add_task("Réserver l'hôtel", log_date=TUESDAY)
+        planned = journal.schedule_task(task.id, 2027, 7)
+        storage.save(journal)
+        loaded = storage.load()
+
+        future_log = loaded.get_future_log()
+        assert [e.to_dict() for e in future_log] == [
+            e.to_dict() for e in journal.get_future_log()
+        ]
+        assert future_log.months() == [(2027, 3), (2027, 7)]
+        assert loaded.get_entry(task.id).status is TaskStatus.SCHEDULED
+        assert loaded.get_entry(planned.id).status is TaskStatus.TODO
+
+    def test_reloaded_month_can_start(
+        self, journal: BulletJournal, storage: JsonStorage
+    ) -> None:
+        """A planned month can still be moved to its monthly log."""
+        storage.save(journal)
+        loaded = storage.load()
+
+        (moved,) = loaded.migrate_future_month(2027, 3)
+        assert moved.name == "Renouveler le passeport"
+        assert moved.id in loaded.get_monthly_log(2027, 3)
+
+    def test_never_opened_future_log_stays_absent(
+        self, storage: JsonStorage
+    ) -> None:
+        """Saving does not create a future log, nor add it to the index."""
+        journal = BulletJournal()
+        journal.add_task("Seule", log_date=MONDAY)
+        storage.save(journal)
+
+        saved = json.loads(storage.path.read_text(encoding="utf-8"))
+        assert saved["future_log"] is None
+        assert storage.load().index.to_dict() == journal.index.to_dict()
+
+    def test_empty_future_log_is_kept(self, storage: JsonStorage) -> None:
+        """An opened but empty future log stays in the index."""
+        journal = BulletJournal()
+        journal.get_future_log()
+        storage.save(journal)
+
+        loaded = storage.load()
+        assert loaded.index.to_dict() == journal.index.to_dict()
+        assert len(loaded.get_future_log()) == 0
+
+    def test_collection_can_hold_a_planned_task(
+        self, journal: BulletJournal, storage: JsonStorage
+    ) -> None:
+        """A collection may reference an entry of the future log."""
+        trip = journal.create_collection("Voyage")
+        (passport,) = journal.get_future_log().entries
+        journal.add_to_collection(trip.id, passport.id)
+        storage.save(journal)
+
+        loaded = storage.load()
+        (reloaded_trip,) = [c for c in loaded.collections if c.id == trip.id]
+        assert reloaded_trip.entries == [loaded.get_entry(passport.id)]
+
+    def test_duplicate_id_with_a_log_is_refused(
+        self, document: Document
+    ) -> None:
+        """An ID of a daily log cannot be reused in the future log."""
+        clone = copy.deepcopy(_first_entry(document))
+        clone["log_date"] = "2027-05-01"
+        document["future_log"]["entries"].append(clone)
+        with pytest.raises(PersistenceError, match="duplicate ID"):
+            journal_from_dict(document)
+
+
 class TestFormatVersions:
     """Old saves stay readable after the format evolves."""
 
     @staticmethod
     def _as_version_1(document: Document) -> Document:
         """Turn a current document into a version 1 document."""
+        del document["future_log"]
         del document["collections"]
         del document["monthly_logs"]
         document["version"] = 1
@@ -780,13 +875,21 @@ class TestFormatVersions:
     @staticmethod
     def _as_version_2(document: Document) -> Document:
         """Turn a current document into a version 2 document."""
+        del document["future_log"]
         del document["collections"]
         document["version"] = 2
         return document
 
+    @staticmethod
+    def _as_version_3(document: Document) -> Document:
+        """Turn a current document into a version 3 document."""
+        del document["future_log"]
+        document["version"] = 3
+        return document
+
     def test_current_version_is_supported(self) -> None:
         """The written version is one of the readable versions."""
-        assert FORMAT_VERSION == 3
+        assert FORMAT_VERSION == 4
         assert FORMAT_VERSION in SUPPORTED_VERSIONS
 
     def test_version_1_file_still_loads(
@@ -815,6 +918,7 @@ class TestFormatVersions:
         assert saved["version"] == FORMAT_VERSION
         assert saved["monthly_logs"] == []
         assert saved["collections"] == []
+        assert saved["future_log"] is None
 
     def test_version_2_file_still_loads(
         self, journal: BulletJournal, document: Document, storage: JsonStorage
@@ -824,6 +928,26 @@ class TestFormatVersions:
         loaded = storage.load()
         assert _snapshot(loaded) == _snapshot(journal)
         assert loaded.collections == []
+
+    def test_version_3_file_still_loads(
+        self, journal: BulletJournal, document: Document, storage: JsonStorage
+    ) -> None:
+        """A save made before the future log keeps logs and collections."""
+        _write(storage, json.dumps(self._as_version_3(document)))
+        loaded = storage.load()
+        assert _snapshot(loaded) == _snapshot(journal)
+        assert [c.to_dict() for c in loaded.collections] == [
+            c.to_dict() for c in journal.collections
+        ]
+        assert not loaded.index.items(IndexKind.FUTURE)
+
+    def test_version_3_cannot_contain_a_future_log(
+        self, document: Document
+    ) -> None:
+        """The future log did not exist in version 3."""
+        document["version"] = 3
+        with pytest.raises(PersistenceError, match="unknown field"):
+            journal_from_dict(document)
 
     def test_version_2_cannot_contain_collections(
         self, document: Document
