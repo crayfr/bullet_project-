@@ -1,8 +1,9 @@
-"""End-to-end scenarios of the Bullet Journal library (Level 1).
+"""End-to-end scenarios of the Bullet Journal library (Levels 1 to 3).
 
 Unlike unit tests, these tests drive the whole stack through the public
 ``BulletJournal`` facade, with real file logging enabled, to check that
-models, daily logs, the journal and logging work together.
+models, logs, migration, collections, display, export, persistence and
+logging work together.
 """
 
 from collections.abc import Iterator
@@ -12,13 +13,21 @@ from pathlib import Path
 
 import pytest
 
+from bujo.display import (
+    format_calendar,
+    format_collection,
+    format_index,
+    format_log,
+)
 from bujo.exceptions import (
     BujoError,
     EmptyNameError,
     EntryNotFoundError,
     InvalidDateError,
     InvalidStateTransitionError,
+    PersistenceError,
 )
+from bujo.export import month_to_markdown, write_markdown
 from bujo.journal import BulletJournal
 from bujo.logging_config import (
     DEBUG_LOG_FILENAME,
@@ -26,10 +35,13 @@ from bujo.logging_config import (
     reset_logging,
     setup_logging,
 )
-from bujo.models import Event, Note, TaskStatus
+from bujo.models import Entry, Event, IndexKind, Note, Signifier, TaskStatus
+from bujo.persistence import FORMAT_VERSION, JsonStorage
+from bujo.search import search_entries
 
 MONDAY: date = date(2026, 12, 7)
 TUESDAY: date = date(2026, 12, 8)
+WEDNESDAY: date = date(2026, 12, 9)
 
 
 @dataclass
@@ -278,3 +290,340 @@ class TestLogFiles:
         env.journal.add_note("Café à 10h — réunion", log_date=MONDAY)
 
         assert "Café à 10h — réunion" in env.debug_text()
+
+
+# ---------------------------------------------------------------------------
+# Level 2: monthly logs, migration, signifiers and display
+# ---------------------------------------------------------------------------
+
+
+def _all_entries(journal: BulletJournal) -> list[Entry]:
+    """Return every entry of the journal, log by log."""
+    logs = [*journal.daily_logs, *journal.monthly_logs]
+    if journal.index.items(IndexKind.FUTURE):
+        logs.append(journal.get_future_log())
+    return [entry for log in logs for entry in log]
+
+
+class TestMigration:
+    """Unfinished tasks are carried over from day to day and month to month."""
+
+    def test_end_of_day_migration(self, env: Env) -> None:
+        """Pending tasks move to the next day, the rest stays behind."""
+        journal = env.journal
+        done = journal.add_task("Rendre le TP", log_date=MONDAY)
+        late = journal.add_task("Lire le chapitre 3", log_date=MONDAY)
+        note = journal.add_note("Penser au parapluie", log_date=MONDAY)
+        journal.complete_task(done.id)
+
+        (moved,) = journal.migrate_day(MONDAY, TUESDAY)
+
+        assert late.status is TaskStatus.MIGRATED
+        assert (moved.name, moved.log_date) == (late.name, TUESDAY)
+        assert moved.status is TaskStatus.TODO and moved.id != late.id
+        assert journal.get_daily_log(MONDAY).entries == [done, late, note]
+        assert journal.pending_tasks() == [moved]
+        assert "Migrated task 'Lire le chapitre 3'" in env.debug_text()
+
+    def test_task_can_be_carried_over_several_times(self, env: Env) -> None:
+        """A task postponed twice keeps only one pending copy."""
+        journal = env.journal
+        task = journal.add_task("Appeler le stage", log_date=MONDAY)
+        second = journal.migrate_task(task.id, TUESDAY)
+        third = journal.migrate_task(second.id, WEDNESDAY)
+
+        assert [t.status for t in (task, second)] == [TaskStatus.MIGRATED] * 2
+        assert journal.pending_tasks() == [third]
+
+    def test_monthly_tasks_roll_over_to_next_month(self, env: Env) -> None:
+        """At the end of the month, pending monthly tasks move on."""
+        journal = env.journal
+        rent = journal.add_monthly_task("Payer le loyer", 2026, 12)
+        gifts = journal.add_monthly_task("Acheter les cadeaux", 2026, 12)
+        journal.complete_task(rent.id)
+
+        (moved,) = journal.migrate_month(2026, 12)
+
+        assert gifts.status is TaskStatus.MIGRATED
+        assert moved.log_date == date(2027, 1, 1)
+        assert [log.label for log in journal.monthly_logs] == [
+            "2026-12",
+            "2027-01",
+        ]
+
+    def test_daily_task_can_go_to_a_monthly_log(self, env: Env) -> None:
+        """A task with no precise day can be moved to the month."""
+        journal = env.journal
+        task = journal.add_task("Trier les photos", log_date=MONDAY)
+        moved = journal.migrate_task_to_month(task.id, 2027, 1)
+
+        assert moved.id in journal.get_monthly_log(2027, 1)
+        assert journal.pending_tasks() == [moved]
+
+    def test_refused_migration_changes_nothing(self, env: Env) -> None:
+        """Migrating a finished task fails, is logged and has no effect."""
+        journal = env.journal
+        task = journal.add_task("Déjà fait", log_date=MONDAY)
+        journal.complete_task(task.id)
+
+        with pytest.raises(InvalidStateTransitionError):
+            journal.migrate_task(task.id, TUESDAY)
+
+        assert task.status is TaskStatus.DONE
+        assert len(journal.get_daily_log(TUESDAY)) == 0
+        assert "Cannot migrate entry" in env.error_text()
+
+
+class TestRapidLogging:
+    """Signifiers and statuses are shown with the Rapid Logging symbols."""
+
+    def test_day_is_rendered_with_every_symbol(self, env: Env) -> None:
+        """Each status and signifier gets its own symbol."""
+        journal = env.journal
+        todo = journal.add_task("À faire", log_date=MONDAY)
+        done = journal.add_task("Fait", log_date=MONDAY)
+        moved = journal.add_task("Reporté", log_date=MONDAY)
+        idea = journal.add_note("Lancer un blog", log_date=MONDAY)
+        journal.add_event(
+            "Réunion", MONDAY, event_time=time(14, 0), log_date=MONDAY
+        )
+        journal.complete_task(done.id)
+        journal.migrate_task(moved.id, TUESDAY)
+        journal.add_signifier(todo.id, Signifier.PRIORITY)
+        journal.add_signifier(idea.id, Signifier.IDEA)
+
+        lines = format_log(journal.get_daily_log(MONDAY)).splitlines()
+
+        assert lines[0] == "Daily Log — 2026-12-07"
+        assert lines[2:] == [
+            "* • À faire",
+            "× Fait",
+            "> Reporté",
+            "! – Lancer un blog",
+            "○ Réunion (14:00)",
+        ]
+
+    def test_signifier_follows_a_migrated_task(self, env: Env) -> None:
+        """The copy keeps the priority of the original."""
+        journal = env.journal
+        task = journal.add_task("Urgent", log_date=MONDAY)
+        journal.add_signifier(task.id, Signifier.PRIORITY)
+        moved = journal.migrate_task(task.id, TUESDAY)
+
+        assert Signifier.PRIORITY in moved.signifiers
+        journal.remove_signifier(moved.id, Signifier.PRIORITY)
+        assert format_log(journal.get_daily_log(TUESDAY)).endswith("• Urgent")
+
+    def test_month_calendar_shows_events_of_every_log(self, env: Env) -> None:
+        """Events written on any day appear on their own date."""
+        journal = env.journal
+        journal.add_event(
+            "Partiel", date(2026, 12, 15), "Amphi A", time(9, 30), MONDAY
+        )
+        journal.add_event("Noël", date(2026, 12, 25), log_date=TUESDAY)
+
+        calendar = journal.get_month_calendar(2026, 12)
+        lines = format_calendar(calendar).splitlines()
+
+        assert len(lines) == 31
+        assert "○ Partiel (09:30)" in lines[14]
+        assert "○ Noël" in lines[24]
+
+
+# ---------------------------------------------------------------------------
+# Level 3: future log, collections, search, export and persistence
+# ---------------------------------------------------------------------------
+
+
+class TestFutureLog:
+    """Tasks are planned for later months, then brought back in time."""
+
+    def test_schedule_then_start_the_month(self, env: Env) -> None:
+        """A scheduled task waits in the future log until its month."""
+        journal = env.journal
+        task = journal.add_task("Renouveler le passeport", log_date=MONDAY)
+        planned = journal.schedule_task(task.id, 2027, 3)
+
+        assert task.status is TaskStatus.SCHEDULED
+        assert format_log(journal.get_daily_log(MONDAY)).endswith(
+            "< Renouveler le passeport"
+        )
+        assert journal.get_future_log().months() == [(2027, 3)]
+
+        (arrived,) = journal.migrate_future_month(2027, 3)
+
+        assert planned.status is TaskStatus.MIGRATED
+        assert arrived.id in journal.get_monthly_log(2027, 3)
+        assert journal.pending_tasks() == [arrived]
+        assert "Scheduled task 'Renouveler le passeport'" in env.debug_text()
+
+    def test_cannot_schedule_in_the_past(self, env: Env) -> None:
+        """Scheduling to the current or an earlier month is refused."""
+        journal = env.journal
+        task = journal.add_task("Trop tard", log_date=MONDAY)
+
+        with pytest.raises(InvalidDateError):
+            journal.schedule_task(task.id, 2026, 12)
+
+        assert task.status is TaskStatus.TODO
+        assert "Cannot schedule entry" in env.error_text()
+
+
+class TestCollections:
+    """Thematic pages gather entries from any log."""
+
+    def test_project_collection(self, env: Env) -> None:
+        """A collection follows its tasks across migration and deletion."""
+        journal = env.journal
+        project = journal.create_collection("Projet Python", "Rendu le 15")
+        code = journal.add_task("Coder la persistance", log_date=MONDAY)
+        slides = journal.add_task("Faire les slides", log_date=MONDAY)
+        journal.add_to_collection(project.id, code.id)
+        journal.add_to_collection(project.id, slides.id)
+
+        moved = journal.migrate_task(code.id, TUESDAY)
+        journal.delete_entry(slides.id)
+
+        assert project.entries == [code, moved]
+        assert format_collection(project).splitlines()[2:] == [
+            "> Coder la persistance",
+            "• Coder la persistance",
+        ]
+
+    def test_index_lists_every_page(self, env: Env) -> None:
+        """The index is kept up to date by the journal."""
+        journal = env.journal
+        journal.add_task("Lire", log_date=MONDAY)
+        journal.add_monthly_task("Budget", 2026, 12)
+        journal.add_future_task("Vacances", 2027, 7)
+        journal.create_collection("Livres")
+
+        assert format_index(journal.index).splitlines() == [
+            "Future:",
+            "  Future Log",
+            "Monthly:",
+            "  Monthly Log — 2026-12",
+            "Daily:",
+            "  Daily Log — 2026-12-07",
+            "Collection:",
+            "  Livres",
+        ]
+
+
+class TestSearch:
+    """Entries of the whole journal can be filtered."""
+
+    def test_search_across_logs(self, env: Env) -> None:
+        """Criteria combine over daily, monthly and future entries."""
+        journal = env.journal
+        python = journal.add_task("Réviser Python", log_date=MONDAY)
+        journal.add_task("Réviser l'anglais", log_date=TUESDAY)
+        journal.add_note("Python 3.13 est sorti", log_date=TUESDAY)
+        journal.add_monthly_task("Projet Python", 2026, 12)
+        journal.add_signifier(python.id, Signifier.PRIORITY)
+        journal.complete_task(python.id)
+        entries = _all_entries(journal)
+
+        names = [e.name for e in search_entries(entries, keyword="python")]
+        assert names == [
+            "Réviser Python",
+            "Python 3.13 est sorti",
+            "Projet Python",
+        ]
+        assert search_entries(
+            entries,
+            entry_type="task",
+            status=TaskStatus.DONE,
+            signifiers=[Signifier.PRIORITY],
+        ) == [python]
+        assert len(
+            search_entries(entries, start_date=TUESDAY, end_date=TUESDAY)
+        ) == 2
+
+
+class TestExport:
+    """A month can be exported as a Markdown file."""
+
+    def test_month_is_written_to_a_markdown_file(
+        self, env: Env, tmp_path: Path
+    ) -> None:
+        """The file holds the calendar, the monthly and the daily logs."""
+        journal = env.journal
+        journal.add_event("Partiel", date(2026, 12, 15), log_date=MONDAY)
+        journal.add_monthly_task("Payer le loyer", 2026, 12)
+        journal.add_task("Réviser", log_date=MONDAY)
+
+        path = write_markdown(
+            month_to_markdown(journal, 2026, 12), tmp_path / "decembre.md"
+        )
+
+        content = path.read_text(encoding="utf-8")
+        assert content.startswith("# 2026-12")
+        for heading in (
+            "## Calendar",
+            "## Monthly Log — 2026-12",
+            "## Daily Log — 2026-12-07",
+        ):
+            assert heading in content
+        assert "Payer le loyer" in content and "Réviser" in content
+
+
+class TestPersistence:
+    """A complete journal is saved, closed and reopened without loss."""
+
+    @staticmethod
+    def _rendered(journal: BulletJournal) -> list[str]:
+        """Return the text rendering of every page of the journal."""
+        pages = [format_log(log) for log in journal.daily_logs]
+        pages += [format_log(log) for log in journal.monthly_logs]
+        pages.append(format_log(journal.get_future_log()))
+        pages += [format_collection(c) for c in journal.collections]
+        pages.append(format_index(journal.index))
+        return pages
+
+    def test_full_journal_round_trip(self, env: Env, tmp_path: Path) -> None:
+        """Every page looks the same and keeps working after a reload."""
+        journal = env.journal
+        task = journal.add_task("Réviser", "Chapitre POO", MONDAY)
+        journal.add_signifier(task.id, Signifier.PRIORITY)
+        journal.migrate_day(MONDAY, TUESDAY)
+        journal.add_event(
+            "Partiel", date(2026, 12, 15), "Amphi A", time(9, 30), TUESDAY
+        )
+        journal.add_note("Idée", "Ajouter une CLI", TUESDAY)
+        journal.add_monthly_task("Payer le loyer", 2026, 12)
+        passport = journal.add_task("Passeport", log_date=TUESDAY)
+        planned = journal.schedule_task(passport.id, 2027, 3)
+        trip = journal.create_collection("Voyage")
+        journal.add_to_collection(trip.id, planned.id)
+        storage = JsonStorage(tmp_path / "data" / "journal.json")
+
+        storage.save(journal)
+        loaded = storage.load()
+
+        assert self._rendered(loaded) == self._rendered(journal)
+        (reloaded_trip,) = loaded.collections
+        assert reloaded_trip.entries == [loaded.get_entry(planned.id)]
+        (arrived,) = loaded.migrate_future_month(2027, 3)
+        assert arrived.name == "Passeport"
+        assert "Saved journal to" in env.debug_text()
+        assert "Loaded journal from" in env.debug_text()
+        assert env.error_text() == ""
+
+    def test_corrupted_file_is_refused_and_logged(
+        self, env: Env, tmp_path: Path
+    ) -> None:
+        """A tampered save is refused with a clear error."""
+        storage = JsonStorage(tmp_path / "journal.json")
+        storage.save(env.journal)
+        saved = storage.path.read_text(encoding="utf-8")
+        version = f'"version": {FORMAT_VERSION}'
+        assert version in saved
+        storage.path.write_text(
+            saved.replace(version, f'"version": "{FORMAT_VERSION}"'),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(PersistenceError, match="unsupported version"):
+            storage.load()
+        assert "Cannot load journal from" in env.error_text()
